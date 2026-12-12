@@ -1,17 +1,87 @@
-import { EditorState } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { EditorState, Prec } from '@codemirror/state';
+import { EditorView, keymap, hoverTooltip, Decoration, ViewPlugin } from '@codemirror/view';
 import { basicSetup } from 'codemirror';
-import { StreamLanguage, syntaxHighlighting, HighlightStyle } from '@codemirror/language';
-import { autocompletion } from '@codemirror/autocomplete';
+import { StreamLanguage, syntaxHighlighting, HighlightStyle, foldService } from '@codemirror/language';
+import { autocompletion, completionStatus, startCompletion } from '@codemirror/autocomplete';
 import { toggleComment } from '@codemirror/commands';
 import { gotoLine } from '@codemirror/search';
 import { linter, setDiagnostics, lintGutter } from '@codemirror/lint';
 import { tags } from '@lezer/highlight';
-import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import './style.css';
 
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+// 按需懒加载 pdfjs-dist，让编辑器首屏包体积减少约一半，同时在打开项目后空闲预热。
+let pdfJsPromise = null;
+function ensurePdfJs() {
+  if (!pdfJsPromise) {
+    pdfJsPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+    ]).then(([pdfjs, workerMod]) => {
+      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return pdfjs;
+    }).catch(error => {
+      pdfJsPromise = null;
+      throw error;
+    });
+  }
+  return pdfJsPromise;
+}
+
+// 按需懒加载 KaTeX，让数学公式编辑、\ref 悬停预览与公式构建器都具备零延迟实时排版，且不增加首屏包体积。
+let katexPromise = null;
+function ensureKatex() {
+  if (!katexPromise) {
+    katexPromise = Promise.all([
+      import('katex'),
+      import('katex/dist/katex-swap.min.css')
+    ]).then(([mod]) => mod.default || mod).catch(error => {
+      katexPromise = null;
+      throw error;
+    });
+  }
+  return katexPromise;
+}
+
+function cleanTexForKatex(raw, envName = '') {
+  let tex = String(raw || '')
+    .replace(/(?<!\\)%.*/g, '')
+    .replace(/\\label\{[^}]*\}/g, '')
+    .replace(/\\(?:nonumber|notag)\b/g, '')
+    .replace(/\\tag\*?\{[^}]*\}/g, '')
+    .trim();
+  if (!tex) return '';
+  const baseEnv = envName.replace(/\*$/, '');
+  if ((baseEnv === 'align' || baseEnv === 'flalign' || baseEnv === 'alignat' || baseEnv === 'eqnarray') && !/\\begin\{aligned\}/.test(tex)) {
+    tex = `\\begin{aligned}\n${tex}\n\\end{aligned}`;
+  } else if (baseEnv === 'gather' && !/\\begin\{gathered\}/.test(tex)) {
+    tex = `\\begin{gathered}\n${tex}\n\\end{gathered}`;
+  } else if (baseEnv === 'multline' && !/\\begin\{aligned\}/.test(tex)) {
+    tex = `\\begin{gathered}\n${tex}\n\\end{gathered}`;
+  }
+  return tex;
+}
+
+async function renderKatexInto(container, rawTex, { displayMode = true, envName = '' } = {}) {
+  if (!container) return false;
+  const cleaned = cleanTexForKatex(rawTex, envName);
+  if (!cleaned) { container.replaceChildren(); return false; }
+  try {
+    const katex = await ensureKatex();
+    const macros = { ...(state.macros || {}) };
+    katex.render(cleaned, container, {
+      displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+      maxExpand: 200,
+      errorColor: '#c04436',
+      macros
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // 与服务端 server/index.mjs 同名常量保持一致（见 docs/round-2026-11-12-contract.md §7）。
 // 前端超时留出 10s 余量，避免服务端还在收尾时前端先断开。
@@ -53,11 +123,51 @@ const state = {
   })(),
   autoSave: (() => { try { return localStorage.getItem('yantai:autoSave') === '1'; } catch { return false; } })(),
   autoCompile: (() => { try { return localStorage.getItem('yantai:autoCompile') === '1'; } catch { return false; } })(),
-  pdfScrollMode: (() => { try { return localStorage.getItem('yantai:pdfMode') === 'single' ? 'single' : 'continuous'; } catch { return 'continuous'; } })(),
+  pdfScrollMode: (() => {
+    try {
+      const saved = localStorage.getItem('yantai:pdfMode');
+      return ['continuous', 'single', 'spread'].includes(saved) ? saved : 'continuous';
+    } catch { return 'continuous'; }
+  })(),
   pdfFitMode: (() => { try { return localStorage.getItem('yantai:pdfFit') === 'page' ? 'page' : 'width'; } catch { return 'width'; } })(),
+  theme: (() => {
+    try {
+      const saved = localStorage.getItem('yantai:theme');
+      return ['light', 'sepia', 'dark'].includes(saved) ? saved : 'light';
+    } catch { return 'light'; }
+  })(),
+  pdfPaperFilter: (() => { try { return localStorage.getItem('yantai:pdfPaperFilter') === '1'; } catch { return false; } })(),
+  liveMathEnabled: (() => { try { return localStorage.getItem('yantai:liveMath') !== '0'; } catch { return true; } })(),
+  autoSnapshotOnCompile: (() => { try { return localStorage.getItem('yantai:autoSnapshot') === '1'; } catch { return false; } })(),
+  dailyWordGoal: (() => {
+    try {
+      const n = Number(localStorage.getItem('yantai:wordGoal'));
+      return Number.isFinite(n) && n >= 0 ? Math.min(200000, Math.floor(n)) : 0;
+    } catch { return 0; }
+  })(),
+  sessionBaselineWords: null,
+  macros: {},
   searchCaseSensitive: false,
   searchRegex: false,
+  searchAllFiles: false,
   searchQuery: '',
+  focusMode: false,
+  templatesExpanded: false,
+  outlineFilter: '',
+  refFilter: 'all',
+  uncitedCount: 0,
+  duplicateLabelCount: 0,
+  health: { hasBib: false, undefinedCites: [], undefinedRefs: [], missingImages: [], missingInputs: [], todos: [], issueCount: 0 },
+  openTabs: [],
+  citeCommand: (() => {
+    try {
+      const saved = localStorage.getItem('yantai:citeCmd');
+      return ['cite', 'citep', 'citet', 'parencite', 'textcite'].includes(saved) ? saved : 'cite';
+    } catch { return 'cite'; }
+  })(),
+  autoSyncPdf: (() => { try { return localStorage.getItem('yantai:autoSyncPdf') === '1'; } catch { return false; } })(),
+  tableAutoEscape: true,
+  editingTableRange: null,
   pdfFingerprint: null,
   compileToken: null,
   pdfStale: false
@@ -165,6 +275,14 @@ const mathCategories = {
     { tex: '\\to', label: '→', title: '趋近/映射' },
     { tex: '\\Rightarrow', label: '⇒', title: '推出' },
     { tex: '\\Leftrightarrow', label: '⇔', title: '等价于' }
+  ],
+  templates: [
+    { tex: 'Y_{it} = \\alpha + \\beta X_{it} + \\gamma \\text{Controls}_{it} + \\mu_i + \\lambda_t + \\varepsilon_{it}', label: '面板回归', title: '双向固定效应面板回归模型' },
+    { tex: '\\min_{\\theta} \\; \\mathcal{L}(\\theta) = \\frac{1}{N} \\sum_{i=1}^{N} \\ell\\left(f_{\\theta}(x_i), y_i\\right) + \\lambda \\|\\theta\\|_2^2', label: '损失函数', title: '带正则项的经验风险最小化' },
+    { tex: '\\begin{aligned}\n  \\min_{x} \\quad & f(x) \\\\\n  \\text{s.t.} \\quad & g_i(x) \\leq 0, \\quad i = 1, \\dots, m \\\\\n  & h_j(x) = 0, \\quad j = 1, \\dots, p\n\\end{aligned}', label: '优化问题', title: '带约束最优化问题 (aligned)' },
+    { tex: '\\mathbb{E}[Y \\mid X = x] = \\int_{-\\infty}^{\\infty} y \\, p(y \\mid x) \\, \\mathrm{d}y', label: '条件期望', title: '连续变量条件期望' },
+    { tex: 'P(A \\mid B) = \\frac{P(B \\mid A) P(A)}{P(B)}', label: '贝叶斯', title: '贝叶斯定理' },
+    { tex: '\\mathrm{Attention}(Q, K, V) = \\mathrm{softmax}\\!\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right) V', label: '注意力', title: '缩放点积注意力机制' }
   ]
 };
 
@@ -203,22 +321,22 @@ const chinesePhrases = EditorState.phrases.of({
 });
 
 const editorTheme = EditorView.theme({
-  '&': { height: '100%', fontSize: 'var(--editor-font-size, 14px)' },
+  '&': { height: '100%', fontSize: 'var(--editor-font-size, 14px)', backgroundColor: 'var(--editor-bg, #ffffff)', color: 'var(--ink, #172126)' },
   '.cm-scroller': { fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace', lineHeight: '1.75', overflow: 'auto' },
-  '.cm-content': { padding: '22px 18px 64px' },
-  '.cm-gutters': { backgroundColor: '#fbfaf6', borderRight: '1px solid #e7e4dc', color: '#aaa9a1' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#e7f3ee88' },
-  '.cm-cursor': { borderLeftColor: '#145b50' },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: '#c9e7db !important' }
+  '.cm-content': { padding: '22px 18px 64px', caretColor: 'var(--accent, #145b50)' },
+  '.cm-gutters': { backgroundColor: 'var(--cm-gutter-bg, #fbfaf6)', borderRight: '1px solid var(--cm-gutter-border, #e7e4dc)', color: 'var(--cm-gutter-fg, #aaa9a1)' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--cm-active-line, #e7f3ee88)' },
+  '.cm-cursor': { borderLeftColor: 'var(--accent, #145b50)' },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--cm-selection, #c9e7db) !important' }
 });
 
 const latexColors = HighlightStyle.define([
-  { tag: tags.keyword, color: '#0f7564', fontWeight: '600' },
-  { tag: tags.comment, color: '#9c9a91', fontStyle: 'italic' },
-  { tag: tags.string, color: '#a05c39' },
-  { tag: tags.bracket, color: '#597e93' },
-  { tag: tags.operator, color: '#9060a2' },
-  { tag: tags.number, color: '#a05c39' }
+  { tag: tags.keyword, color: 'var(--cm-keyword, #0f7564)', fontWeight: '600' },
+  { tag: tags.comment, color: 'var(--cm-comment, #9c9a91)', fontStyle: 'italic' },
+  { tag: tags.string, color: 'var(--cm-string, #a05c39)' },
+  { tag: tags.bracket, color: 'var(--cm-bracket, #597e93)' },
+  { tag: tags.operator, color: 'var(--cm-operator, #9060a2)' },
+  { tag: tags.number, color: 'var(--cm-number, #a05c39)' }
 ]);
 
 function populateFileDiagnostics(diagnostics = []) {
@@ -231,20 +349,49 @@ function populateFileDiagnostics(diagnostics = []) {
   }
   refreshEditorDiagnostics();
   renderTree();
+  renderOpenTabs();
 }
 
-// Compile messages are kept per file; only the file on screen gets markers.
+// Compile messages are kept per file; also merge unambiguous live pre-compile health warnings.
 function currentFileDiagnostics() {
   if (!state.activeFile) return [];
-  const items = fileDiagnostics.get(state.activeFile);
-  if (!items?.length) return [];
   const doc = editor.state.doc;
   if (!doc.lines) return [];
-  return items.map(item => {
-    const row = doc.line(Math.max(1, Math.min(item.line || 1, doc.lines)));
+  const out = [];
+  const compileLines = new Set();
+  const items = fileDiagnostics.get(state.activeFile) || [];
+  for (const item of items) {
+    const lineNum = Math.max(1, Math.min(item.line || 1, doc.lines));
+    compileLines.add(lineNum);
+    const row = doc.line(lineNum);
     const message = item.hint ? `${item.message}\n💡 ${item.hint}` : item.message;
-    return { from: row.from, to: row.to, severity: item.kind === 'error' ? 'error' : 'warning', message };
-  });
+    out.push({ from: row.from, to: row.to, severity: item.kind === 'error' ? 'error' : 'warning', message });
+  }
+  if (state.activeFile.endsWith('.tex') && state.health) {
+    const pushHealth = (lineNum, message) => {
+      if (!lineNum || lineNum < 1 || lineNum > doc.lines || compileLines.has(lineNum)) return;
+      const row = doc.line(lineNum);
+      out.push({ from: row.from, to: row.to, severity: 'warning', message: `[预检] ${message}` });
+    };
+    if (state.health.hasBib) {
+      for (const item of state.health.undefinedCites || []) {
+        if (item.file === state.activeFile) pushHealth(item.line, `文献 \\cite{${item.key}} 在 .bib 中不存在`);
+      }
+    }
+    for (const item of state.health.undefinedRefs || []) {
+      if (item.file === state.activeFile) pushHealth(item.line, `交叉引用 \\ref{${item.key}} 找不到对应的 \\label`);
+    }
+    for (const item of state.health.missingImages || []) {
+      if (item.file === state.activeFile) pushHealth(item.line, `项目中找不到图片 ${item.target}`);
+    }
+    for (const item of state.health.missingInputs || []) {
+      if (item.file === state.activeFile) pushHealth(item.line, `项目中找不到引入文件 ${item.target}`);
+    }
+    for (const item of state.labels || []) {
+      if (item.duplicate && item.file === state.activeFile) pushHealth(item.line, `标签 \\label{${item.key}} 存在重复定义`);
+    }
+  }
+  return out;
 }
 
 function refreshEditorDiagnostics() {
@@ -299,19 +446,145 @@ async function buildSnippetPreamble(documentText) {
   return '\\documentclass[UTF8,a4paper,12pt]{ctexart}\n\\usepackage{amsmath,amssymb,graphicx,booktabs}\n';
 }
 
+function detectEnclosingLatexBlock(doc, pos) {
+  const curLine = doc.lineAt(pos).number;
+  // Find \begin{document} so we never try to snippet-compile the preamble
+  let bodyFloorLine = 1;
+  for (let i = 1; i <= Math.min(doc.lines, 300); i++) {
+    if (/\\begin\{document\}/.test(doc.line(i).text)) { bodyFloorLine = i + 1; break; }
+  }
+  if (curLine < bodyFloorLine) return { inPreamble: true };
+
+  // 1. Check enclosing \begin{env}...\end{env} (outermost block environment within ±120 lines)
+  const blockEnvs = new Set([
+    'equation', 'equation*', 'align', 'align*', 'gather', 'gather*', 'multline', 'multline*',
+    'flalign', 'flalign*', 'alignat', 'alignat*', 'eqnarray', 'eqnarray*',
+    'table', 'table*', 'figure', 'figure*', 'tabular', 'tabularx', 'longtable',
+    'itemize', 'enumerate', 'description', 'theorem', 'lemma', 'definition', 'corollary',
+    'proposition', 'proof', 'remark', 'example', 'abstract', 'quote', 'algorithm', 'lstlisting'
+  ]);
+  const envStack = [];
+  const scanStart = Math.max(bodyFloorLine, curLine - 120);
+  const scanEnd = Math.min(doc.lines, curLine + 120);
+  let bestEnv = null;
+  for (let ln = scanStart; ln <= scanEnd; ln++) {
+    const clean = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+    for (const m of clean.matchAll(/\\(begin|end)\{([A-Za-z*]+)\}/g)) {
+      const kind = m[1];
+      const name = m[2];
+      if (name === 'document') continue;
+      if (kind === 'begin') {
+        envStack.push({ name, line: ln });
+      } else {
+        for (let k = envStack.length - 1; k >= 0; k--) {
+          if (envStack[k].name === name) {
+            const startLn = envStack[k].line;
+            envStack.splice(k, 1);
+            if (startLn <= curLine && ln >= curLine && blockEnvs.has(name)) {
+              if (!bestEnv || (startLn <= bestEnv.fromLine && ln >= bestEnv.toLine)) {
+                bestEnv = { fromLine: startLn, toLine: ln, label: name };
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (bestEnv) {
+    return {
+      from: doc.line(bestEnv.fromLine).from,
+      to: doc.line(bestEnv.toLine).to,
+      fromLine: bestEnv.fromLine,
+      toLine: bestEnv.toLine,
+      label: `\\begin{${bestEnv.label}}`
+    };
+  }
+
+  // 2. Check enclosing \[ ... \] or $$ ... $$ display math within ±40 lines
+  let openMathLine = null;
+  let mathStyle = null;
+  for (let ln = curLine; ln >= Math.max(bodyFloorLine, curLine - 40); ln--) {
+    const clean = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+    if (ln < curLine && (/\\\]/.test(clean) || (mathStyle === '$$' && /\$\$/.test(clean)))) break;
+    if (/\\\[/.test(clean)) { openMathLine = ln; mathStyle = '\\['; break; }
+    if (/\$\$/.test(clean)) { openMathLine = ln; mathStyle = '$$'; break; }
+  }
+  if (openMathLine !== null) {
+    const closeRe = mathStyle === '\\[' ? /\\\]/ : /\$\$/;
+    for (let ln = curLine; ln <= Math.min(doc.lines, curLine + 40); ln++) {
+      const clean = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+      if (ln === openMathLine && mathStyle === '$$' && (clean.match(/\$\$/g) || []).length >= 2) {
+        return { from: doc.line(ln).from, to: doc.line(ln).to, fromLine: ln, toLine: ln, label: '行间公式' };
+      }
+      if (ln > openMathLine || mathStyle === '\\[') {
+        if (closeRe.test(clean)) {
+          return { from: doc.line(openMathLine).from, to: doc.line(ln).to, fromLine: openMathLine, toLine: ln, label: '行间公式' };
+        }
+      }
+    }
+  }
+
+  // 3. Fall back to current non-empty paragraph (up to 60 lines)
+  const curText = doc.line(curLine).text.trim();
+  if (!curText || /^\\end\{document\}/.test(curText)) return null;
+  let fromLine = curLine;
+  let toLine = curLine;
+  while (fromLine > bodyFloorLine && curLine - fromLine < 30) {
+    const prev = doc.line(fromLine - 1).text.trim();
+    if (!prev || /^\\(?:chapter|section|subsection|subsubsection|end\{document\})/.test(prev)) break;
+    fromLine--;
+  }
+  while (toLine < doc.lines && toLine - fromLine < 60) {
+    const next = doc.line(toLine + 1).text.trim();
+    if (!next || /^\\(?:chapter|section|subsection|subsubsection|end\{document\})/.test(next)) break;
+    toLine++;
+  }
+  return {
+    from: doc.line(fromLine).from,
+    to: doc.line(toLine).to,
+    fromLine,
+    toLine,
+    label: '当前段落'
+  };
+}
+
 async function compileSelectedText() {
   if (!state.activeFile?.endsWith('.tex')) { notify('请先打开 .tex 文件', 'error'); return; }
+  const doc = editor.state.doc;
   const range = editor.state.selection.main;
-  if (range.empty) { notify('先选中一段公式、表格或段落，再按 ⌘L 极速预览选段', 'info'); return; }
-  const fromLine = editor.state.doc.lineAt(range.from).number;
-  const toLine = editor.state.doc.lineAt(range.to).number;
-  const documentText = editor.state.doc.toString();
-  const body = documentText.slice(range.from, range.to);
+  let from = range.from;
+  let to = range.to;
+  let fromLine;
+  let toLine;
+  let autoLabel = null;
+  if (range.empty) {
+    const detected = detectEnclosingLatexBlock(doc, range.head);
+    if (detected?.inPreamble) {
+      notify('光标位于导言区，请移到公式、表格或正文段落内再按 ⌘L', 'info');
+      return;
+    }
+    if (!detected) {
+      notify('先将光标放在公式/表格/段落内，或选中片段再按 ⌘L 极速预览', 'info');
+      return;
+    }
+    from = detected.from;
+    to = detected.to;
+    fromLine = detected.fromLine;
+    toLine = detected.toLine;
+    autoLabel = detected.label;
+  } else {
+    fromLine = doc.lineAt(from).number;
+    toLine = doc.lineAt(to).number;
+  }
+  const documentText = doc.toString();
+  const body = documentText.slice(from, to);
   if (!body.trim()) { notify('选中的内容为空', 'error'); return; }
   const preamble = (await buildSnippetPreamble(documentText)).trimEnd();
   const source = `${preamble}\n\\pagestyle{empty}\n\\begin{document}\n${body}\n\\end{document}\n`;
   const bodyStart = preamble.split('\n').length + 4;
   showTab('preview');
+  if (autoLabel) notify(`⚡ 已自动识别 ${autoLabel}（第 ${fromLine}–${toLine} 行）进行极速预览`, 'info');
   compileSnippet({ source, editorFile: state.activeFile, fromLine, toLine, bodyStart });
 }
 
@@ -343,7 +616,36 @@ function toggleCommentKeepingSelection() {
   });
 }
 
+const chainCompletionCommands = new Set([
+  '\\cite{}', '\\citet{}', '\\citep{}', '\\ref{}', '\\eqref{}', '\\autoref{}', '\\pageref{}',
+  '\\input{}', '\\include{}', '\\includegraphics{}', '\\begin{}', '\\end{}'
+]);
+
+const latexSnippetCompletions = [
+  { label: '\\fig', detail: '图片浮动体 figure', template: '\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{▯}\n  \\caption{图片标题}\n  \\label{fig:sample}\n\\end{figure}' },
+  { label: '\\subfig', detail: '双栏并排子图', template: '\\begin{figure}[htbp]\n  \\centering\n  \\begin{minipage}[t]{0.48\\linewidth}\n    \\centering\n    \\includegraphics[width=\\linewidth]{▯}\n    \\caption{左图标题}\\label{fig:left}\n  \\end{minipage}\\hfill\n  \\begin{minipage}[t]{0.48\\linewidth}\n    \\centering\n    \\includegraphics[width=\\linewidth]{}\n    \\caption{右图标题}\\label{fig:right}\n  \\end{minipage}\n\\end{figure}' },
+  { label: '\\tab', detail: '学术三线表 booktabs', template: '\\begin{table}[htbp]\n  \\centering\n  \\caption{▯}\n  \\label{tab:sample}\n  \\begin{tabular}{lcc}\n    \\toprule\n    方法 & 指标 A & 指标 B \\\\\n    \\midrule\n    基线模型 & 85.2 & 84.1 \\\\\n    本文方法 & \\textbf{91.4} & \\textbf{90.8} \\\\\n    \\bottomrule\n  \\end{tabular}\n\\end{table}' },
+  { label: '\\eq', detail: '带编号公式 equation', template: '\\begin{equation}\n  ▯\n  \\label{eq:sample}\n\\end{equation}' },
+  { label: '\\ali', detail: '多行对齐公式 align', template: '\\begin{align}\n  ▯ &=  \\\\\n    &= \n\\end{align}' },
+  { label: '\\thm', detail: '定理 theorem', template: '\\begin{theorem}\n  ▯\n\\end{theorem}' },
+  { label: '\\lem', detail: '引理 lemma', template: '\\begin{lemma}\n  ▯\n\\end{lemma}' },
+  { label: '\\def', detail: '定义 definition', template: '\\begin{definition}\n  ▯\n\\end{definition}' },
+  { label: '\\prf', detail: '证明 proof', template: '\\begin{proof}\n  ▯\n\\end{proof}' },
+  { label: '\\abs', detail: '摘要 abstract', template: '\\begin{abstract}\n  ▯\n\\end{abstract}' }
+];
+
 function applyCommandCompletion(view, completion, from, to) {
+  if (completion.template) {
+    const marker = '▯';
+    const pos = completion.template.indexOf(marker);
+    const text = completion.template.replace(marker, '');
+    const cursor = pos >= 0 ? from + pos : from + text.length;
+    view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: cursor }, scrollIntoView: true });
+    if (completion.label === '\\fig' || completion.label === '\\subfig') {
+      requestAnimationFrame(() => startCompletion(view));
+    }
+    return;
+  }
   const text = completion.applyText || completion.label;
   const bracePos = text.indexOf('{}');
   const cursor = bracePos >= 0 ? from + bracePos + 1 : from + text.length;
@@ -352,10 +654,13 @@ function applyCommandCompletion(view, completion, from, to) {
     selection: { anchor: cursor },
     scrollIntoView: true
   });
+  if (chainCompletionCommands.has(text)) {
+    requestAnimationFrame(() => startCompletion(view));
+  }
 }
 
 function latexCompletions(context) {
-  const argMatch = context.matchBefore(/\\(cite[a-zA-Z]*|ref|eqref|autoref|pageref|input|include|includegraphics(?:\[[^\]]*\])?)\{([^}]*)$/);
+  const argMatch = context.matchBefore(/\\(cite[a-zA-Z*]*|ref|eqref|autoref|pageref|cref|Cref|nameref|input|include|includegraphics(?:\[[^\]]*\])?)\{([^}]*)$/);
   if (argMatch) {
     const cmd = argMatch.text.match(/^\\([a-zA-Z]+)/)?.[1] || '';
     const openBraceOffset = argMatch.text.lastIndexOf('{') + 1;
@@ -370,20 +675,25 @@ function latexCompletions(context) {
           label: ref.key,
           type: 'variable',
           detail: ref.title || ref.type,
-          info: [ref.author, ref.year, ref.file].filter(Boolean).join(' · ')
+          info: [
+            ref.citeCount > 0 ? `被引 ${ref.citeCount} 次` : '',
+            ref.author,
+            ref.year,
+            ref.file
+          ].filter(Boolean).join(' · ')
         })),
         validFor: /^[^,}]*$/
       };
     }
-    if (['ref', 'eqref', 'autoref', 'pageref'].includes(cmd)) {
+    if (['ref', 'eqref', 'autoref', 'pageref', 'cref', 'Cref', 'nameref'].includes(cmd)) {
       return {
         from,
         options: state.labels.map(item => ({
           label: item.key,
           type: 'variable',
-          detail: item.context || item.file
+          detail: (item.duplicate ? '⚠️ 重复 · ' : '') + (item.context || item.file)
         })),
-        validFor: /^[^}]*$/
+        validFor: /^[^,}]*$/
       };
     }
     if (cmd === 'input' || cmd === 'include') {
@@ -433,8 +743,10 @@ function latexCompletions(context) {
           const closeBrace = after === '}' ? '' : '}';
           const closeOffset = after === '}' ? 1 : 0;
           if (isBegin) {
-            const snippet = `${env}${closeBrace}\n  \n\\end{${env}}`;
-            const cursor = start + env.length + closeBrace.length + 3;
+            const isList = env === 'itemize' || env === 'enumerate';
+            const inner = isList ? '  \\item ' : '  ';
+            const snippet = `${env}${closeBrace}\n${inner}\n\\end{${env}}`;
+            const cursor = start + env.length + closeBrace.length + 1 + inner.length;
             view.dispatch({ changes: { from: start, to: end + closeOffset, insert: snippet }, selection: { anchor: cursor }, scrollIntoView: true });
           } else {
             const snippet = `${env}${closeBrace}`;
@@ -450,13 +762,678 @@ function latexCompletions(context) {
   if (!word || (word.from === word.to && !context.explicit)) return null;
   return {
     from: word.from,
-    options: commands.map(command => ({
-      label: command,
-      type: 'keyword',
-      apply: (view, completion, from, to) => applyCommandCompletion(view, completion, from, to)
-    })),
+    options: [
+      ...latexSnippetCompletions.map(item => ({
+        label: item.label,
+        type: 'snippet',
+        detail: `模板 · ${item.detail}`,
+        template: item.template,
+        boost: 1,
+        apply: (view, completion, from, to) => applyCommandCompletion(view, completion, from, to)
+      })),
+      ...commands.map(command => ({
+        label: command,
+        type: 'keyword',
+        apply: (view, completion, from, to) => applyCommandCompletion(view, completion, from, to)
+      }))
+    ],
     validFor: /^\\[A-Za-z]*$/
   };
+}
+
+function hasUnclosedEnvironment(doc, envName) {
+  const escaped = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const beginRe = new RegExp(`\\\\begin\\{${escaped}\\}`, 'g');
+  const endRe = new RegExp(`\\\\end\\{${escaped}\\}`, 'g');
+  const text = stripLatexComments(doc.toString());
+  const begins = (text.match(beginRe) || []).length;
+  const ends = (text.match(endRe) || []).length;
+  return begins > ends;
+}
+
+function smartLatexEnter(view) {
+  if (completionStatus(view.state) === 'active') return false;
+  if (!state.activeFile?.endsWith('.tex')) return false;
+  const { selection, doc } = view.state;
+  if (selection.ranges.length !== 1 || !selection.main.empty) return false;
+  const pos = selection.main.head;
+  const line = doc.lineAt(pos);
+  const col = pos - line.from;
+  const before = line.text.slice(0, col);
+  const after = line.text.slice(col);
+  if (after.trim() !== '') return false;
+
+  const beginMatch = before.match(/^(\s*)\\begin\{([A-Za-z*]+)\}(?:\[[^\]]*\]|\{[^{}]*\})*\s*$/);
+  if (beginMatch && beginMatch[2] !== 'document' && hasUnclosedEnvironment(doc, beginMatch[2])) {
+    const indent = beginMatch[1];
+    const env = beginMatch[2];
+    const isList = env === 'itemize' || env === 'enumerate' || env === 'description';
+    const inner = isList ? `${indent}  \\item ` : `${indent}  `;
+    const insert = `\n${inner}\n${indent}\\end{${env}}`;
+    view.dispatch({
+      changes: { from: pos, to: pos, insert },
+      selection: { anchor: pos + 1 + inner.length },
+      scrollIntoView: true
+    });
+    return true;
+  }
+
+  const emptyItemMatch = before.match(/^(\s*)\\item\s*$/);
+  if (emptyItemMatch) {
+    const indent = emptyItemMatch[1];
+    view.dispatch({
+      changes: { from: line.from, to: pos, insert: indent },
+      selection: { anchor: line.from + indent.length },
+      scrollIntoView: true
+    });
+    return true;
+  }
+
+  const itemMatch = before.match(/^(\s*)\\item\s+\S/);
+  if (itemMatch && !before.includes('\\end{')) {
+    const insert = `\n${itemMatch[1]}\\item `;
+    view.dispatch({
+      changes: { from: pos, to: pos, insert },
+      selection: { anchor: pos + insert.length },
+      scrollIntoView: true
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function smartLatexTab(view) {
+  if (completionStatus(view.state) === 'active') return false;
+  if (!state.activeFile?.endsWith('.tex')) return false;
+  const { selection, doc } = view.state;
+  if (selection.ranges.length !== 1 || !selection.main.empty) return false;
+  const pos = selection.main.head;
+  const line = doc.lineAt(pos);
+  const col = pos - line.from;
+  if (col === 0 || /^\s+$/.test(line.text.slice(0, col))) return false;
+  const rest = line.text.slice(col, col + 24);
+  if (rest.startsWith('}{')) {
+    view.dispatch({ selection: { anchor: pos + 2 }, scrollIntoView: true });
+    return true;
+  }
+  if (rest.startsWith('}_{') || rest.startsWith('}^{')) {
+    view.dispatch({ selection: { anchor: pos + 3 }, scrollIntoView: true });
+    return true;
+  }
+  if (/^[}\]\)$]/.test(rest)) {
+    view.dispatch({ selection: { anchor: pos + 1 }, scrollIntoView: true });
+    return true;
+  }
+  return false;
+}
+
+function pickCommaTokenAtCol(argText, argStartCol, col) {
+  let cursor = 0;
+  for (const part of argText.split(',')) {
+    const start = argStartCol + cursor;
+    const end = start + part.length;
+    if (col >= start && col <= end) return part.trim();
+    cursor += part.length + 1;
+  }
+  return argText.split(',')[0]?.trim() || '';
+}
+
+function resolveProjectIncludeTarget(rawTarget) {
+  const cleaned = (rawTarget || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned) return null;
+  const candidates = [cleaned, `${cleaned}.tex`];
+  if (state.activeFile?.includes('/')) {
+    const baseDir = state.activeFile.split('/').slice(0, -1).join('/');
+    candidates.push(`${baseDir}/${cleaned}`, `${baseDir}/${cleaned}.tex`);
+  }
+  for (const cand of candidates) {
+    const found = state.files.find(f => f.path === cand && f.type === 'text');
+    if (found) return found.path;
+  }
+  return null;
+}
+
+function resolveLatexCommandAtPos(doc, pos) {
+  const line = doc.lineAt(pos);
+  const col = pos - line.from;
+  let commentCut = line.text.length;
+  for (let i = 0; i < line.text.length; i++) {
+    if (line.text[i] === '%' && (i === 0 || line.text[i - 1] !== '\\')) {
+      commentCut = i;
+      break;
+    }
+  }
+  if (col >= commentCut) return null;
+  const cleanLine = line.text.slice(0, commentCut);
+  const cmdRegex = /\\([A-Za-z@*]+)(?:\s*\[[^\]]*\])*\{([^}]*)\}/g;
+  for (const match of cleanLine.matchAll(cmdRegex)) {
+    const startCol = match.index || 0;
+    const endCol = startCol + match[0].length;
+    if (col < startCol || col > endCol) continue;
+    const cmd = match[1];
+    const arg = match[2];
+    const argStartCol = startCol + match[0].lastIndexOf('{') + 1;
+    const from = line.from + startCol;
+    const to = line.from + endCol;
+    if (['input', 'include', 'subfile'].includes(cmd)) {
+      return { kind: 'include', target: arg.trim(), from, to };
+    }
+    if (['bibliography', 'addbibresource'].includes(cmd)) {
+      return { kind: 'bibfile', target: pickCommaTokenAtCol(arg, argStartCol, col), from, to };
+    }
+    if (cmd.startsWith('cite')) {
+      return { kind: 'cite', target: pickCommaTokenAtCol(arg, argStartCol, col), from, to };
+    }
+    if (['ref', 'eqref', 'autoref', 'pageref', 'cref', 'Cref', 'nameref'].includes(cmd)) {
+      return { kind: 'ref', target: pickCommaTokenAtCol(arg, argStartCol, col), from, to };
+    }
+    if (cmd === 'label') {
+      return { kind: 'label', target: arg.trim(), from, to };
+    }
+    if (cmd === 'includegraphics') {
+      return { kind: 'image', target: arg.trim(), from, to };
+    }
+  }
+  return null;
+}
+
+const foldHeadingLevels = { part: 0, chapter: 1, section: 2, subsection: 3, subsubsection: 4 };
+
+const latexFoldService = foldService.of((editorState, lineStart) => {
+  if (!state.activeFile?.endsWith('.tex')) return null;
+  const doc = editorState.doc;
+  const line = doc.lineAt(lineStart);
+  const clean = line.text.replace(/(?<!\\)%.*/, '');
+
+  const beginMatch = clean.match(/\\begin\{([A-Za-z*]+)\}/);
+  if (beginMatch && beginMatch[1] !== 'document') {
+    const envName = beginMatch[1];
+    const esc = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tokenRe = new RegExp(`\\\\(begin|end)\\{${esc}\\}`, 'g');
+    let depth = 0;
+    const limit = Math.min(doc.lines, line.number + 800);
+    for (let ln = line.number; ln <= limit; ln++) {
+      const text = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+      for (const m of text.matchAll(tokenRe)) {
+        depth += m[1] === 'begin' ? 1 : -1;
+        if (depth === 0) {
+          return ln > line.number ? { from: line.to, to: doc.line(ln).to } : null;
+        }
+      }
+    }
+    return null;
+  }
+
+  const headMatch = clean.match(/^\s*\\(part|chapter|section|subsection|subsubsection)\*?\{/);
+  if (headMatch) {
+    const level = foldHeadingLevels[headMatch[1]];
+    let endLine = line.number;
+    const limit = Math.min(doc.lines, line.number + 1500);
+    for (let ln = line.number + 1; ln <= limit; ln++) {
+      const text = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+      if (/^\s*\\end\{document\}/.test(text)) break;
+      const nextHead = text.match(/^\s*\\(part|chapter|section|subsection|subsubsection)\*?\{/);
+      if (nextHead && foldHeadingLevels[nextHead[1]] <= level) break;
+      endLine = ln;
+    }
+    while (endLine > line.number && !doc.line(endLine).text.trim()) endLine--;
+    return endLine > line.number ? { from: line.to, to: doc.line(endLine).to } : null;
+  }
+  return null;
+});
+
+const matchingEnvMark = Decoration.mark({ class: 'cm-matching-env' });
+const unmatchedEnvMark = Decoration.mark({ class: 'cm-unmatched-env' });
+
+function computeMatchingEnvDecorations(view) {
+  if (!state.activeFile?.endsWith('.tex')) return Decoration.none;
+  const { doc, selection } = view.state;
+  if (selection.ranges.length !== 1 || !selection.main.empty) return Decoration.none;
+  const pos = selection.main.head;
+  const line = doc.lineAt(pos);
+  const col = pos - line.from;
+  const clean = line.text.replace(/(?<!\\)%.*/, '');
+  if (col > clean.length) return Decoration.none;
+  let hit = null;
+  for (const m of clean.matchAll(/\\(begin|end)\{([A-Za-z*]+)\}/g)) {
+    const start = m.index || 0;
+    const end = start + m[0].length;
+    if (col >= start && col <= end) {
+      hit = { kind: m[1], env: m[2], from: line.from + start, to: line.from + end };
+      break;
+    }
+  }
+  if (!hit || hit.env === 'document') return Decoration.none;
+
+  const esc = hit.env.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tokenRe = new RegExp(`\\\\(begin|end)\\{${esc}\\}`, 'g');
+  let depth = 0;
+  let partner = null;
+  if (hit.kind === 'begin') {
+    const limit = Math.min(doc.lines, line.number + 400);
+    for (let ln = line.number; ln <= limit && !partner; ln++) {
+      const l = doc.line(ln);
+      const t = l.text.replace(/(?<!\\)%.*/, '');
+      for (const m of t.matchAll(tokenRe)) {
+        const s = l.from + (m.index || 0);
+        if (ln === line.number && s < hit.from) continue;
+        depth += m[1] === 'begin' ? 1 : -1;
+        if (depth === 0) { partner = { from: s, to: s + m[0].length }; break; }
+      }
+    }
+  } else {
+    const limit = Math.max(1, line.number - 400);
+    for (let ln = line.number; ln >= limit && !partner; ln--) {
+      const l = doc.line(ln);
+      const t = l.text.replace(/(?<!\\)%.*/, '');
+      const matches = [...t.matchAll(tokenRe)];
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const m = matches[i];
+        const s = l.from + (m.index || 0);
+        if (ln === line.number && s > hit.from) continue;
+        depth += m[1] === 'end' ? 1 : -1;
+        if (depth === 0) { partner = { from: s, to: s + m[0].length }; break; }
+      }
+    }
+  }
+  if (partner) {
+    const ranges = [hit, partner].sort((a, b) => a.from - b.from).map(r => matchingEnvMark.range(r.from, r.to));
+    return Decoration.set(ranges);
+  }
+  return Decoration.set([unmatchedEnvMark.range(hit.from, hit.to)]);
+}
+
+const matchingEnvPlugin = ViewPlugin.fromClass(class {
+  constructor(view) { this.decorations = computeMatchingEnvDecorations(view); }
+  update(update) {
+    if (update.selectionSet || update.docChanged) {
+      this.decorations = computeMatchingEnvDecorations(update.view);
+    }
+  }
+}, { decorations: v => v.decorations });
+
+function buildHoverCard({ badge, badgeClass = '', title, meta, snippet, mathTex = '', imageSrc, actions = [] }) {
+  const dom = document.createElement('div');
+  dom.className = 'yantai-hover-card';
+  if (badge) {
+    const top = document.createElement('div');
+    top.className = 'hover-card-badge' + (badgeClass ? ` ${badgeClass}` : '');
+    top.textContent = badge;
+    dom.append(top);
+  }
+  if (title) {
+    const heading = document.createElement('div');
+    heading.className = 'hover-card-title';
+    heading.textContent = title;
+    dom.append(heading);
+  }
+  if (meta) {
+    const metaEl = document.createElement('div');
+    metaEl.className = 'hover-card-meta';
+    metaEl.textContent = meta;
+    dom.append(metaEl);
+  }
+  if (imageSrc) {
+    const img = document.createElement('img');
+    img.className = 'hover-card-img';
+    img.src = imageSrc;
+    img.alt = title || '图片预览';
+    dom.append(img);
+  }
+  if (mathTex) {
+    const mathBox = document.createElement('div');
+    mathBox.className = 'hover-card-math';
+    mathBox.textContent = mathTex;
+    dom.append(mathBox);
+    void renderKatexInto(mathBox, mathTex, { displayMode: true });
+  } else if (snippet) {
+    const pre = document.createElement('pre');
+    pre.className = 'hover-card-snippet';
+    pre.textContent = snippet;
+    dom.append(pre);
+  }
+  if (actions.length) {
+    const bar = document.createElement('div');
+    bar.className = 'hover-card-actions';
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hover-card-btn';
+      btn.textContent = act.label;
+      btn.addEventListener('mousedown', e => e.preventDefault());
+      btn.addEventListener('click', () => act.run());
+      bar.append(btn);
+    }
+    dom.append(bar);
+  }
+  return dom;
+}
+
+const latexHoverTooltip = hoverTooltip((view, pos) => {
+  if (!state.projectRoot || !state.activeFile?.endsWith('.tex')) return null;
+  const resolved = resolveLatexCommandAtPos(view.state.doc, pos);
+  if (!resolved || !resolved.target) return null;
+
+  if (resolved.kind === 'cite') {
+    const entry = state.references.find(ref => ref.key === resolved.target);
+    return {
+      pos: resolved.from,
+      end: resolved.to,
+      above: true,
+      create() {
+        if (entry) {
+          return {
+            dom: buildHoverCard({
+              badge: `@${entry.type || 'bib'} · 被引 ${entry.citeCount || 0} 次`,
+              title: entry.title || entry.key,
+              meta: [entry.author, entry.venue, entry.year, entry.file ? `${entry.file}:${entry.line || 1}` : ''].filter(Boolean).join(' · '),
+              actions: [
+                ...(entry.file ? [{ label: '跳转定义 ↗', run: () => openFile(entry.file, entry.line || 1) }] : []),
+                { label: '✎ 全篇重命名', run: () => openSymbolRenameModal('cite', entry.key) }
+              ]
+            })
+          };
+        }
+        return {
+          dom: buildHoverCard({
+            badge: '未找到文献条目',
+            badgeClass: 'warn',
+            title: resolved.target,
+            meta: '尚未在项目 .bib 文件中定义该文献 key',
+            actions: [{ label: '＋ 立即添加此文献', run: () => openQuickBibImport(resolved.target) }]
+          })
+        };
+      }
+    };
+  }
+
+  if (resolved.kind === 'ref') {
+    const entry = state.labels.find(item => item.key === resolved.target);
+    const localLoc = !entry ? findLabelInBufferOrState(resolved.target) : null;
+    return {
+      pos: resolved.from,
+      end: resolved.to,
+      above: true,
+      create() {
+        if (entry) {
+          return {
+            dom: buildHoverCard({
+              badge: (entry.duplicate ? '⚠️ 重复标签 · ' : '') + `交叉引用 · 被引 ${entry.refCount || 0} 次`,
+              badgeClass: entry.duplicate ? 'warn' : '',
+              title: `\\label{${entry.key}}`,
+              meta: [entry.context, `${entry.file}:${entry.line || 1}`].filter(Boolean).join(' · '),
+              mathTex: entry.mathTex || '',
+              snippet: entry.snippet || '',
+              actions: [
+                { label: '跳转定义 ↗', run: () => openFile(entry.file, entry.line || 1) },
+                { label: '✎ 全篇重命名', run: () => openSymbolRenameModal('label', entry.key) }
+              ]
+            })
+          };
+        }
+        if (localLoc) {
+          return {
+            dom: buildHoverCard({
+              badge: '当前文件标签',
+              title: `\\label{${resolved.target}}`,
+              meta: `${localLoc.file}:${localLoc.line}`,
+              actions: [
+                { label: '跳转定义 ↗', run: () => openFile(localLoc.file, localLoc.line) },
+                { label: '✎ 全篇重命名', run: () => openSymbolRenameModal('label', resolved.target) }
+              ]
+            })
+          };
+        }
+        return {
+          dom: buildHoverCard({
+            badge: '未定义标签',
+            badgeClass: 'warn',
+            title: `\\label{${resolved.target}}`,
+            meta: '项目中尚未找到该 \\label 定义'
+          })
+        };
+      }
+    };
+  }
+
+  if (resolved.kind === 'label') {
+    const entry = state.labels.find(item => item.key === resolved.target);
+    const refs = entry?.refCount || 0;
+    return {
+      pos: resolved.from,
+      end: resolved.to,
+      above: true,
+      create() {
+        return {
+          dom: buildHoverCard({
+            badge: entry?.duplicate ? '⚠️ 重复定义标签' : (refs > 0 ? `已被引用 ${refs} 次` : '尚未被引用'),
+            badgeClass: entry?.duplicate ? 'warn' : '',
+            title: resolved.target,
+            mathTex: entry?.mathTex || '',
+            meta: '按住 ⌘ 单击反查全篇引用，或按 F2 全篇同步重命名',
+            actions: [
+              { label: '🔍 查找全篇引用', run: () => openSearchWithQuery(resolved.target) },
+              { label: '✎ 全篇重命名 (F2)', run: () => openSymbolRenameModal('label', resolved.target) }
+            ]
+          })
+        };
+      }
+    };
+  }
+
+  if (resolved.kind === 'image') {
+    const exts = ['', '.png', '.jpg', '.jpeg', '.pdf', '.svg', '.eps'];
+    const found = state.files.find(f => f.type === 'image' && exts.some(ext => f.path === `${resolved.target}${ext}`));
+    return {
+      pos: resolved.from,
+      end: resolved.to,
+      above: true,
+      create() {
+        if (found) {
+          const canThumb = /\.(png|jpe?g|svg)$/i.test(found.path);
+          return {
+            dom: buildHoverCard({
+              badge: '项目图片',
+              title: found.path,
+              imageSrc: canThumb ? `/api/asset?path=${encodeURIComponent(found.path)}` : '',
+              meta: canThumb ? '' : '矢量/PDF 图片（编译后显示在右侧预览中）',
+              actions: [{
+                label: '在插入面板查看 ↗',
+                run: () => {
+                  if (state.focusMode) toggleFocusMode(false);
+                  showTab('insert');
+                  $('#imageSelect').value = found.path;
+                  updateImageThumb();
+                }
+              }]
+            })
+          };
+        }
+        return {
+          dom: buildHoverCard({
+            badge: '找不到图片',
+            badgeClass: 'warn',
+            title: resolved.target,
+            meta: '请确认图片已导入项目且路径拼写正确'
+          })
+        };
+      }
+    };
+  }
+
+  if (resolved.kind === 'include') {
+    const targetPath = resolveProjectIncludeTarget(resolved.target);
+    return {
+      pos: resolved.from,
+      end: resolved.to,
+      above: true,
+      create() {
+        if (targetPath) {
+          const words = state.wordCounts[targetPath]?.total;
+          const headings = state.projectOutline.filter(h => h.file === targetPath).slice(0, 4).map(h => `§ ${h.title}`);
+          return {
+            dom: buildHoverCard({
+              badge: `章节文件${words != null ? ` · ${words.toLocaleString()} 字` : ''}`,
+              title: targetPath,
+              snippet: headings.join('\n'),
+              actions: [{ label: '打开章节 ↗', run: () => openFile(targetPath) }]
+            })
+          };
+        }
+        const suggested = resolved.target.endsWith('.tex') ? resolved.target : `${resolved.target}.tex`;
+        return {
+          dom: buildHoverCard({
+            badge: '文件不存在',
+            badgeClass: 'warn',
+            title: suggested,
+            meta: '项目中还没有这个章节文件',
+            actions: [{
+              label: '＋ 立即创建',
+              run: async () => {
+                try {
+                  const created = await send('/api/file', 'POST', { path: suggested, content: '' });
+                  state.files = (await request('/api/tree')).files;
+                  renderTree(); renderRootPicker();
+                  await openFile(created.path);
+                  notify(`已创建并打开 ${created.path}`, 'success');
+                } catch (error) { notify(error.message, 'error'); }
+              }
+            }]
+          })
+        };
+      }
+    };
+  }
+
+  return null;
+}, { hoverTime: 260 });
+
+const wrapPairs = { '$': '$', '{': '}', '(': ')', '[': ']' };
+const smartSelectionWrap = EditorView.inputHandler.of((view, from, to, text) => {
+  if (!state.activeFile?.endsWith('.tex') || view.composing) return false;
+  if (from >= to || text.length !== 1 || !Object.hasOwn(wrapPairs, text)) return false;
+  const close = wrapPairs[text];
+  const selected = view.state.doc.sliceString(from, to);
+  view.dispatch({
+    changes: { from, to, insert: `${text}${selected}${close}` },
+    selection: { anchor: from + 1, head: from + 1 + selected.length },
+    scrollIntoView: true
+  });
+  return true;
+});
+
+function findLabelInBufferOrState(labelKey) {
+  if (!labelKey) return null;
+  if (state.activeFile?.endsWith('.tex')) {
+    const lines = editor.state.doc.toString().split('\n');
+    const escaped = labelKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\\\label\\{\\s*${escaped}\\s*\\}`);
+    for (let i = 0; i < lines.length; i++) {
+      const clean = lines[i].replace(/(?<!\\)%.*/, '');
+      if (re.test(clean)) return { file: state.activeFile, line: i + 1 };
+    }
+  }
+  const hit = state.labels.find(item => item.key === labelKey && item.file);
+  return hit ? { file: hit.file, line: hit.line || 1 } : null;
+}
+
+async function handleCmdClickInEditor(event, view) {
+  if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.button !== 0 || event.detail !== 1) {
+    return false;
+  }
+  const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+  if (pos == null) return false;
+  const resolved = resolveLatexCommandAtPos(view.state.doc, pos);
+  if (!resolved || !resolved.target) return false;
+
+  event.preventDefault();
+  if (resolved.kind === 'include') {
+    const targetPath = resolveProjectIncludeTarget(resolved.target);
+    if (targetPath) {
+      await openFile(targetPath);
+      notify(`已跳转至 ${targetPath}`);
+    } else if (state.projectRoot) {
+      const suggested = resolved.target.endsWith('.tex') ? resolved.target : `${resolved.target}.tex`;
+      showModal({
+        title: '创建引入的章节文件',
+        description: `项目中尚未找到 ${suggested}，是否立即创建该文件？`,
+        value: suggested,
+        placeholder: 'sections/intro.tex',
+        submit: '创建并打开',
+        action: async value => {
+          try {
+            const created = await send('/api/file', 'POST', { path: value.trim(), content: '' });
+            state.files = (await request('/api/tree')).files;
+            renderTree(); renderRootPicker();
+            await openFile(created.path);
+            notify(`已创建并打开 ${created.path}`, 'success');
+          } catch (error) { notify(error.message, 'error'); }
+        }
+      });
+    }
+    return true;
+  }
+
+  if (resolved.kind === 'bibfile') {
+    const cand = resolved.target.endsWith('.bib') ? resolved.target : `${resolved.target}.bib`;
+    const found = state.files.find(f => f.path === cand || f.path.endsWith(`/${cand}`));
+    if (found) {
+      await openFile(found.path);
+      notify(`已打开文献库 ${found.path}`);
+    } else {
+      notify(`未找到文献库文件 ${cand}`, 'info');
+    }
+    return true;
+  }
+
+  if (resolved.kind === 'cite') {
+    const entry = state.references.find(ref => ref.key === resolved.target);
+    if (entry?.file) {
+      await openFile(entry.file, entry.line || 1);
+      notify(`已定位文献 ${entry.key} (${entry.file}:${entry.line || 1})`);
+    } else {
+      if (state.focusMode) toggleFocusMode(false);
+      showTab('references');
+      $('#referenceSearch').value = resolved.target;
+      state.refQuery = resolved.target;
+      renderReferences();
+      notify(`未在 .bib 中找到条目 ${resolved.target}，已打开引用面板`, 'info');
+    }
+    return true;
+  }
+
+  if (resolved.kind === 'ref') {
+    const loc = findLabelInBufferOrState(resolved.target);
+    if (loc) {
+      await openFile(loc.file, loc.line);
+      notify(`已定位 \\label{${resolved.target}} (${loc.file}:${loc.line})`);
+    } else {
+      notify(`未找到 \\label{${resolved.target}} 的定义位置`, 'info');
+    }
+    return true;
+  }
+
+  if (resolved.kind === 'label') {
+    openSearchWithQuery(resolved.target);
+    return true;
+  }
+
+  if (resolved.kind === 'image') {
+    const exts = ['', '.png', '.jpg', '.jpeg', '.pdf', '.svg', '.eps'];
+    const found = state.files.find(f => f.type === 'image' && exts.some(ext => f.path === `${resolved.target}${ext}`));
+    if (found) {
+      if (state.focusMode) toggleFocusMode(false);
+      showTab('insert');
+      $('#imageSelect').value = found.path;
+      updateImageThumb();
+      notify(`已预览图片 ${found.path}`);
+    } else {
+      notify(`未在项目中找到图片 ${resolved.target}`, 'info');
+    }
+    return true;
+  }
+  return false;
 }
 
 let outlineTimer = null;
@@ -473,32 +1450,26 @@ function runDeferredEditorUpdates() {
 }
 
 function scheduleEditorUpdates() {
-  statsCache.valid = false;
   clearTimeout(outlineTimer);
   outlineTimer = setTimeout(runDeferredEditorUpdates, 120);
-  if (state.autoSave && state.dirty && state.activeFile) {
-    clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(async () => {
-      if (state.dirty && state.activeFile && !state.compiling) {
-        const saved = await saveFile({ silent: true });
-        // 自动保存触发的编译：撞到「已有编译任务」直接跳过，不弹提示
-        if (saved && state.autoCompile && !state.compiling) compile({ silentSuccess: true, silent: true });
-      }
-    }, 1500);
-  }
+  scheduleAutoSave();
+}
+
+function scheduleAutoSave() {
+  clearTimeout(autoSaveTimer);
+  if (!state.autoSave || !state.dirty || !state.activeFile) return;
+  autoSaveTimer = setTimeout(async () => {
+    // Compiling reads from disk. Resume the save when the compiler releases its slot.
+    if (state.compiling || !state.autoSave || !state.dirty) return;
+    const saved = await saveFile({ silent: true });
+    if (saved && state.autoCompile && !state.compiling) compile({ silentSuccess: true, silent: true });
+  }, 1500);
 }
 
 const extensions = [
-  basicSetup,
-  chinesePhrases,
-  latexLanguage,
-  syntaxHighlighting(latexColors),
-  editorTheme,
-  EditorView.lineWrapping,
-  autocompletion({ override: [latexCompletions] }),
-  linter(() => currentFileDiagnostics(), { delay: 400 }),
-  lintGutter(),
-  keymap.of([
+  Prec.high(keymap.of([
+    { key: 'Enter', run: smartLatexEnter },
+    { key: 'Tab', run: smartLatexTab },
     {
       key: 'Mod-s',
       run: () => {
@@ -512,37 +1483,96 @@ const extensions = [
     { key: 'Mod-l', run: () => { compileSelectedText(); return true; } },
     { key: 'Mod-j', run: () => { syncCursorToPdf(); return true; } },
     { key: 'Mod-p', run: () => { openQuickSwitcher(); return true; } },
+    { key: 'Mod-k', run: () => { openQuickSwitcher('>'); return true; } },
+    { key: 'Mod-Alt-ArrowLeft', run: () => { cycleOpenTab(-1); return true; } },
+    { key: 'Mod-Alt-ArrowRight', run: () => { cycleOpenTab(1); return true; } },
     { key: 'Mod-Shift-e', run: () => { goToNextDiagnostic(); return true; } },
+    { key: 'F2', run: () => { triggerRenameAtCursor(); return true; } },
     { key: 'Mod-\\', run: () => { toggleSidebar(); return true; } },
+    { key: 'Mod-Shift-\\', run: () => { toggleFocusMode(); return true; } },
+    { key: 'Mod-Shift-/', run: () => { toggleShortcutsModal(); return true; } },
     { key: 'Mod-b', run: () => { quickSnippet('bold'); return true; } },
     { key: 'Mod-i', run: () => { quickSnippet('italic'); return true; } },
     { key: 'Mod-m', run: () => { quickSnippet('inlineMath'); return true; } },
     { key: 'Mod-/', run: () => { toggleCommentKeepingSelection(); return true; } }
-  ]),
+  ])),
+  basicSetup,
+  chinesePhrases,
+  latexLanguage,
+  syntaxHighlighting(latexColors),
+  editorTheme,
+  EditorView.lineWrapping,
+  latexFoldService,
+  matchingEnvPlugin,
+  latexHoverTooltip,
+  smartSelectionWrap,
+  autocompletion({ override: [latexCompletions] }),
+  linter(() => currentFileDiagnostics(), { delay: 400 }),
+  lintGutter(),
   EditorView.domEventHandlers({
+    click(event, view) {
+      if (!event.metaKey && !event.ctrlKey) return false;
+      void handleCmdClickInEditor(event, view);
+      return false;
+    },
     dblclick(event, view) {
       // Plain double-click keeps CodeMirror's default word selection; ⌘ double-click compiles it.
       if (!event.metaKey && !event.ctrlKey) return false;
       const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
       if (pos == null) return false;
+      if (resolveLatexCommandAtPos(view.state.doc, pos)) return false;
       const line = view.state.doc.lineAt(pos);
       view.dispatch({ selection: { anchor: line.from, head: line.to } });
       compileSelectedText();
       event.preventDefault();
       return true;
     },
-    paste(event) {
+    paste(event, view) {
       if (!state.projectRoot || !state.activeFile?.endsWith('.tex')) return false;
       const items = Array.from(event.clipboardData?.items || []);
       const imageItem = items.find(item => item.type.startsWith('image/'));
-      if (!imageItem) return false;
-      const file = imageItem.getAsFile();
-      if (!file) return false;
-      event.preventDefault();
-      const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
-      const namedFile = new File([file], `paste-${Date.now()}.${ext}`, { type: file.type });
-      importPastedImage(namedFile);
-      return true;
+      if (imageItem) {
+        const file = imageItem.getAsFile();
+        if (!file) return false;
+        event.preventDefault();
+        const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+        const namedFile = new File([file], `paste-${Date.now()}.${ext}`, { type: file.type });
+        importPastedImage(namedFile);
+        return true;
+      }
+      const plain = event.clipboardData?.getData('text/plain') || '';
+      const trimmed = plain.trim();
+      const beforeFrom = view.state.selection.main.from;
+      const fileAtPaste = state.activeFile;
+      const schedulePasteAssist = callback => {
+        requestAnimationFrame(() => {
+          if (state.activeFile !== fileAtPaste) return;
+          const afterTo = editor.state.selection.main.head;
+          if (afterTo > beforeFrom) callback(beforeFrom, afterTo);
+        });
+      };
+      if (plain.includes('\t') && plain.includes('\n')) {
+        const parsed = parseDelimitedTable(plain);
+        if (parsed && parsed.rowCount >= 2 && parsed.colCount >= 2) {
+          schedulePasteAssist((from, to) => showPastedTableOffer(parsed, from, to));
+          return false;
+        }
+      }
+      if (/^@[a-zA-Z]+\s*\{[^,\s}]+\s*,/.test(trimmed) && trimmed.includes('}')) {
+        schedulePasteAssist((from, to) => showSmartPasteOffer({ kind: 'bibtex', raw: trimmed, from, to }));
+        return false;
+      }
+      if (trimmed.length <= 240 && !trimmed.includes('\n') && (
+        /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+$/i.test(trimmed)
+        || /^(?:https?:\/\/arxiv\.org\/(?:abs|pdf)\/|arxiv:\s*)(\d{4}\.\d{4,5}(?:v\d+)?)$/i.test(trimmed)
+      )) {
+        schedulePasteAssist((from, to) => showSmartPasteOffer({ kind: 'identifier', raw: trimmed, from, to }));
+        return false;
+      }
+      if (looksLikeMarkdownPaste(plain)) {
+        schedulePasteAssist((from, to) => showSmartPasteOffer({ kind: 'markdown', raw: plain, from, to }));
+      }
+      return false;
     },
     drop(event) {
       if (!state.projectRoot || !state.activeFile?.endsWith('.tex')) return false;
@@ -557,20 +1587,30 @@ const extensions = [
       }
       importPastedImage(imageFile);
       return true;
+    },
+    scroll() {
+      hideSelectionToolbar();
+      return false;
     }
   }),
   EditorView.updateListener.of(update => {
     if (update.docChanged && state.activeFile) {
       state.dirty = true;
       // 输入路径上只做 O(行数) 的行数/按钮刷新 + O(1) 缓存失效，全量正则交给 scheduleEditorUpdates
-      renderFileStatus();
+      renderFileStatus({ updateWordCount: false });
       scheduleEditorUpdates();
+      scheduleLiveMathPreview();
+      hideSelectionToolbar();
     }
     if (update.selectionSet) {
       renderCursorPosition();
-      // 选区随输入一起变短时字数条要跟着变；纯光标移动只换大纲高亮，绝不重算全文字数
-      if (update.docChanged) renderWordCount();
-      else highlightOutlineAtCursor();
+      scheduleLiveMathPreview();
+      scheduleSectionBreadcrumb();
+      if (!update.docChanged) {
+        highlightOutlineAtCursor();
+        scheduleSelectionToolbar();
+        if (statsCache.doc === update.state.doc && (!update.state.selection.main.empty || statsCache.selectionKey)) renderWordCount();
+      }
     }
   })
 ];
@@ -586,6 +1626,28 @@ document.querySelector('#app').innerHTML = `
           <span class="topbar-menu-caption">写作偏好</span>
           <label class="autosave-toggle" title="修改停顿后自动保存到本机文件"><input type="checkbox" id="autoSaveToggle" /><span>自动保存</span></label>
           <label class="autosave-toggle" title="保存时自动在后台编译更新 PDF"><input type="checkbox" id="autoCompileToggle" /><span>保存即编译</span></label>
+          <label class="autosave-toggle" title="编译成功后自动将右侧 PDF 定位并高亮到当前光标行"><input type="checkbox" id="autoSyncToggle" /><span>跟随光标</span></label>
+          <div class="studio-menu-anchor">
+            <button class="button subtle studio-menu-btn" id="studioMenuBtn" type="button" aria-haspopup="true" aria-expanded="false" title="版本快照、投稿打包、宏包管理、主题与偏好">工具 ▾</button>
+            <div class="studio-menu" id="studioMenu" role="menu" hidden>
+              <button type="button" class="studio-menu-item" id="menuSnapshots"><span>🕒 版本快照与对比</span><kbd>Time Machine</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuExport"><span>📦 打包投稿 ZIP / 合并单文件</span><kbd>Export</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuPreamble"><span>⚙ 导言区与宏包管理</span><kbd>Preamble</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuRenameSymbol"><span>✎ 全篇重命名标签/文献</span><kbd>F2</kbd></button>
+              <div class="studio-menu-sep"></div>
+              <div class="studio-menu-theme-row">
+                <span>写作主题</span>
+                <div class="theme-pills" id="themePills">
+                  <button type="button" data-theme-choice="light" title="宣纸亮白">宣纸</button>
+                  <button type="button" data-theme-choice="sepia" title="羊皮护眼">羊皮</button>
+                  <button type="button" data-theme-choice="dark" title="深夜墨韵暗色">深夜</button>
+                </div>
+              </div>
+              <label class="studio-menu-toggle"><input type="checkbox" id="liveMathToggle" /><span>实时 KaTeX 公式预览</span></label>
+              <label class="studio-menu-toggle"><input type="checkbox" id="pdfPaperFilterToggle" /><span>PDF 深夜/护眼反色底纸</span></label>
+              <label class="studio-menu-toggle"><input type="checkbox" id="autoSnapshotToggle" /><span>编译成功自动存快照</span></label>
+            </div>
+          </div>
           <button class="button subtle" id="openProjectTop" title="打开或切换项目文件夹">打开项目</button>
           <button class="button subtle topbar-close-btn" id="topbarClose" type="button">收起菜单</button>
         </div>
@@ -599,8 +1661,8 @@ document.querySelector('#app').innerHTML = `
       <aside class="sidebar">
         <div class="sidebar-heading">
           <div class="sidebar-ViewTabs" role="tablist" aria-label="侧栏视图">
-            <button class="sidebar-tab active" data-side="files">项目文件</button>
-            <button class="sidebar-tab" data-side="outline">文档大纲 <span id="outlineCount"></span></button>
+            <button class="sidebar-tab active" data-side="files" title="查看项目文件列表">文件</button>
+            <button class="sidebar-tab" data-side="outline" title="查看章节结构大纲">大纲 <span id="outlineCount"></span></button>
           </div>
           <div class="sidebar-actions">
             <button class="icon-button" id="quickOpenBtn" title="快速打开文件或章节 (⌘P)" aria-label="快速打开">⚡</button>
@@ -616,16 +1678,25 @@ document.querySelector('#app').innerHTML = `
           </div>
           <div class="tree" id="fileTree"></div>
           <button class="sidebar-add" id="newFile">＋ 新建 .tex / .bib 文件</button>
-          <div class="sidebar-bottom">
-            <div class="mini-heading">从模板开始</div>
-            <button class="template-button" data-template="chinese"><span class="template-icon">中</span><span>中文论文<small>章节 · 摘要 · 目录</small></span><span class="chevron">›</span></button>
-            <button class="template-button" data-template="english"><span class="template-icon english">EN</span><span>英文论文<small>Article 起步结构</small></span><span class="chevron">›</span></button>
+          <div class="sidebar-bottom" id="templatesSection">
+            <button type="button" class="mini-heading-toggle" id="toggleTemplatesBtn" aria-expanded="true">
+              <span>从模板开始</span>
+              <span class="template-fold-arrow" id="templatesFoldArrow">▾</span>
+            </button>
+            <div class="templates-body" id="templatesBody">
+              <button type="button" class="template-button" id="sidebarFirstPaper"><span class="template-icon">文</span><span>写第一篇论文<small>填入正文，直接预览</small></span><span class="chevron">›</span></button>
+              <button class="template-button" data-template="chinese"><span class="template-icon">中</span><span>中文论文<small>章节 · 摘要 · 目录</small></span><span class="chevron">›</span></button>
+              <button class="template-button" data-template="english"><span class="template-icon english">EN</span><span>英文论文<small>Article 起步结构</small></span><span class="chevron">›</span></button>
+            </div>
           </div>
         </div>
         <div id="outlineSidePane" class="side-pane" hidden>
           <div class="outline-scope-bar">
             <button type="button" class="scope-chip active" data-outline-scope="project">全篇大纲</button>
             <button type="button" class="scope-chip" data-outline-scope="file">当前文件</button>
+          </div>
+          <div class="tree-filter-wrap" id="outlineFilterWrap" hidden>
+            <input type="search" id="outlineFilterInput" placeholder="过滤章节标题…" aria-label="过滤章节大纲" />
           </div>
           <div class="tree outline-tree" id="outlineTree"></div>
         </div>
@@ -635,8 +1706,9 @@ document.querySelector('#app').innerHTML = `
           <div class="file-tab" id="fileTab"><span class="file-tab-icon">T</span><span>未打开文件</span></div>
           <div class="toolbar-spacer"></div>
           <div class="editor-tools-group">
-            <button type="button" class="toolbar-chip" id="syncToPdfBtn" title="在右侧 PDF 中定位当前光标所在位置 (⌘J)" disabled>定位 PDF ⇢</button>
+            <button type="button" class="toolbar-chip" id="syncToPdfBtn" title="在右侧 PDF 中定位当前光标所在位置 (⌘J)" disabled>定位 PDF</button>
             <button type="button" class="toolbar-chip" id="snippetCompileBtn" title="只编译当前选中的公式或段落进行极速预览 (⌘L)" disabled>选段预览</button>
+            <button type="button" class="toolbar-chip" id="focusModeBtn" title="切换专注写作模式，收起侧栏与右侧栏 (⌘⇧\\)" aria-pressed="false">专注</button>
             <div class="font-sizer" title="调整编辑器字号">
               <button type="button" id="fontSmaller" aria-label="缩小字号">A-</button>
               <button type="button" id="fontLarger" aria-label="放大字号">A+</button>
@@ -644,6 +1716,8 @@ document.querySelector('#app').innerHTML = `
           </div>
           <label class="root-picker">主文件 <select id="rootFile" aria-label="选择编译主文件"></select></label>
         </div>
+        <div class="open-tabs-bar" id="openTabsBar" hidden role="tablist" aria-label="已打开的文件标签"></div>
+        <div class="section-breadcrumb" id="sectionBreadcrumb" hidden aria-label="当前章节位置"></div>
         <div class="quickbar">
           <span class="quickbar-label">快捷插入</span>
           <button data-snippet="section" title="插入章节 \\section">章节</button>
@@ -655,8 +1729,11 @@ document.querySelector('#app').innerHTML = `
           <button data-snippet="itemize" title="无序列表">无序列表</button>
           <button data-snippet="enumerate" title="有序列表">有序列表</button>
           <button data-snippet="figure" title="快速插入图片浮动体">图片框</button>
-          <button data-snippet="cite" title="插入文献引用">引用</button>
-          <span class="quickbar-tip">粘贴/拖拽图片自动存图 · ⌘双击行选段预览</span>
+          <button data-snippet="tableQuick" title="插入学术三线表模板">三线表</button>
+          <button data-snippet="cite" title="插入文献引用并展开自动补全">引用</button>
+          <button data-snippet="ref" title="插入交叉引用并展开标签列表">交叉引用</button>
+          <button data-snippet="footnote" title="插入脚注 \\footnote">脚注</button>
+          <span class="quickbar-tip">悬停引用即时预览 · 粘贴表格/图片自动识别 · ⌘K 命令面板</span>
         </div>
         <div class="conflict-bar" id="conflictBar" hidden>
           <span>⚠️ 该文件已在其他程序中被修改，直接保存会覆盖外部改动。</span>
@@ -666,15 +1743,41 @@ document.querySelector('#app').innerHTML = `
             <button type="button" class="conflict-btn primary" id="forceSaveConflictFile">覆盖磁盘</button>
           </div>
         </div>
+        <div class="paste-table-bar" id="pasteTableBar" hidden>
+          <span id="pasteTableSummary">📋 检测到多行表格数据，是否直接转为学术三线表？</span>
+          <div class="conflict-actions">
+            <button type="button" class="paste-table-btn primary" id="convertPastedTableBtn">一键转为三线表</button>
+            <button type="button" class="paste-table-btn" id="openPastedTableDesignerBtn">进表格设计器</button>
+            <button type="button" class="paste-table-btn" id="dismissPastedTableBtn">保留纯文本</button>
+          </div>
+        </div>
         <div class="editor-wrap">
           <div id="editor"></div>
+          <div class="selection-toolbar" id="selectionToolbar" hidden role="toolbar" aria-label="选区快捷排版">
+            <button type="button" data-sel-act="bold" title="加粗 (⌘B)"><strong>B</strong></button>
+            <button type="button" data-sel-act="italic" title="斜体 (⌘I)"><em>I</em></button>
+            <button type="button" data-sel-act="inlineMath" title="行内公式 (⌘M)">$</button>
+            <button type="button" data-sel-act="comment" title="切换 % 注释 (⌘/)">%</button>
+            <button type="button" data-sel-act="snippet" title="极速编译预览所选片段 (⌘L)">⚡ 预览</button>
+          </div>
+          <div class="live-math-bar" id="liveMathBar" hidden>
+            <span class="live-math-badge" id="liveMathBadge">∑ 实时公式</span>
+            <div class="live-math-render" id="liveMathRender"></div>
+            <div class="live-math-actions">
+              <button type="button" class="mini-action-btn" id="liveMathSnippetBtn" title="调用 Tectonic 按项目真实字体精排此公式 (⌘L)">⚡ 精排</button>
+              <button type="button" class="mini-action-btn" id="liveMathCloseBtn" title="暂时关闭实时公式预览（可在「工具」重新开启）">×</button>
+            </div>
+          </div>
           <div class="empty-editor" id="emptyEditor">
             <div class="empty-illustration">∑</div>
-            <h1>让论文写作更顺手</h1>
-            <p>打开本机 LaTeX 项目，直接编辑、编译并查看 PDF。</p>
-            <button class="button primary" id="emptyOpen">打开项目文件夹</button>
+            <h1>从第一段开始写论文</h1>
+            <p>填入题目和正文，就能看到排版好的中文论文。</p>
+            <div class="empty-paper-actions">
+              <button type="button" class="button primary" id="startFirstPaper">写第一篇论文</button>
+              <button type="button" class="button subtle" id="emptyOpen">打开已有论文</button>
+            </div>
             <div id="recentProjectsEmpty" class="recent-projects-empty" hidden></div>
-            <div class="empty-hint">文件只保存在你的电脑中 · 按 ⌘P 随时快速切换文件</div>
+            <div class="empty-hint">论文保存在你选择的本机文件夹中</div>
           </div>
         </div>
         <div class="editor-footer">
@@ -682,18 +1785,22 @@ document.querySelector('#app').innerHTML = `
             <span id="fileStatus">等待打开文件</span>
             <button type="button" id="cursorPos" class="footer-cursor-btn" title="点击跳转到指定行号" hidden>行 1, 列 1</button>
           </div>
-          <span id="wordCount" class="footer-stats"></span>
-          <span class="footer-shortcuts">⌘P 跳转 <span>·</span> ⌘F 查找 <span>·</span> ⌘⇧F 全局搜 <span>·</span> ⌘J 定位PDF <span>·</span> ⌘↵ 编译</span>
+          <div class="footer-right">
+            <button type="button" id="wordCount" class="footer-stats footer-stats-btn" title="点击查看各章节字数分布与本次写作进度"></button>
+            <div class="stats-popover" id="statsPopover" hidden></div>
+            <button type="button" class="footer-help-btn" id="commandPaletteBtn" title="打开命令面板 (⌘K)，支持 >命令 / @文献 / #标签 / :行号">⌘K 命令</button>
+            <button type="button" class="footer-help-btn" id="shortcutsHelpBtn" title="查看全部快捷键与 LaTeX 写作技巧 (⌘?)">⌨ 快捷键</button>
+          </div>
         </div>
       </main>
-      <div class="resizer" id="panelResizer" title="拖拽调整编辑区与右侧栏宽度" aria-label="调整分栏宽度"></div>
+      <div class="resizer" id="panelResizer" title="拖拽调整分栏宽度 · 双击恢复默认比例" aria-label="调整分栏宽度"></div>
       <section class="inspector">
         <div class="inspector-tabs" role="tablist" aria-label="右侧面板">
           <button data-tab="preview" class="active">PDF 预览</button><button data-tab="insert">插入工具</button><button data-tab="references">引用 <span id="refTotalCount"></span></button><button data-tab="logs">编译日志 <span id="errorCount"></span></button>
         </div>
         <div class="inspector-content preview-pane" id="previewPane">
           <div class="preview-toolbar">
-            <span id="previewCaption">尚未编译</span>
+            <span id="previewCaption" title="双击 PDF 页面任意位置可反向定位到 LaTeX 源码">尚未编译</span>
             <div class="preview-controls" id="previewControls" hidden>
               <button id="previousPage" title="上一页">‹</button>
               <span class="page-jumper"><input id="pageInput" type="number" min="1" value="1" aria-label="页码" /> / <span id="pageTotal">1</span></span>
@@ -704,13 +1811,21 @@ document.querySelector('#app').innerHTML = `
               <button id="zoomIn" title="放大">＋</button>
               <span class="control-divider"></span>
               <button id="togglePdfMode" class="mode-toggle" title="切换连续滚动窗口与单页模式">滚动</button>
+              <button id="pdfSearchToggle" class="mode-toggle" type="button" title="在 PDF 预览中查找文字" aria-label="在 PDF 中查找文字" aria-expanded="false">🔍</button>
             </div>
             <div class="preview-actions" id="previewActions" hidden>
-              <a id="downloadPdf" class="preview-action-btn primary" download title="下载/导出当前终版 PDF 文件">导出 PDF ↓</a>
-              <button id="revealPdf" class="preview-action-btn" type="button" title="在 macOS Finder 中直接高亮选中此 PDF 文件">📂 定位</button>
-              <button id="cleanBuildTop" class="preview-action-btn danger" type="button" title="一键删除 .latex-tools/build 下的过程 PDF 与日志缓存">🗑️ 清理</button>
-              <a id="openPdf" class="preview-action-btn" target="_blank" rel="noopener" title="在浏览器新标签页打开 PDF">打开 ↗</a>
+              <a id="downloadPdf" class="preview-action-btn primary" download title="下载/导出当前终版 PDF 文件">导出 ↓</a>
+              <button id="revealPdf" class="preview-action-btn icon-only" type="button" title="在 macOS Finder 中直接高亮选中此 PDF 文件" aria-label="在 Finder 中定位 PDF">📂</button>
+              <button id="cleanBuildTop" class="preview-action-btn danger icon-only" type="button" title="一键删除 .latex-tools/build 下的过程 PDF 与日志缓存" aria-label="清理编译缓存">🗑️</button>
+              <a id="openPdf" class="preview-action-btn icon-only" target="_blank" rel="noopener" title="在浏览器新标签页打开 PDF" aria-label="在新标签页打开 PDF">↗</a>
             </div>
+          </div>
+          <div class="pdf-search-bar" id="pdfSearchBar" hidden>
+            <input id="pdfSearchInput" type="search" placeholder="在 PDF 中查找文字…" autocomplete="off" aria-label="在 PDF 中查找文字" />
+            <span id="pdfSearchMeta" class="pdf-search-meta"></span>
+            <button type="button" class="pdf-search-nav" id="pdfSearchPrev" title="上一处匹配 (⇧⏎)" aria-label="上一处匹配">↑</button>
+            <button type="button" class="pdf-search-nav" id="pdfSearchNext" title="下一处匹配 (⏎)" aria-label="下一处匹配">↓</button>
+            <button type="button" class="pdf-search-nav" id="pdfSearchClose" title="关闭查找 (Esc)" aria-label="关闭 PDF 查找">×</button>
           </div>
           <div class="snippet-banner" id="snippetBanner" hidden>
             <span id="snippetBannerText">⚡ 当前为选段极速预览</span>
@@ -730,23 +1845,35 @@ document.querySelector('#app').innerHTML = `
               <button type="button" data-math-cat="greek">希腊字母</button>
               <button type="button" data-math-cat="matrix">矩阵/结构</button>
               <button type="button" data-math-cat="relation">关系/箭头</button>
+              <button type="button" data-math-cat="templates">论文模板</button>
             </div>
             <div class="math-palette" id="mathPalette"></div>
             <label>公式内容（在框内按 ⌘↵ 可直接插入）<textarea id="equationInput" rows="3" placeholder="E = mc^2"></textarea></label>
+            <div class="formula-live-wrap" id="formulaLivePreviewWrap" hidden>
+              <span class="formula-live-label">KaTeX 实时预览</span>
+              <div class="formula-live-render" id="formulaLivePreview"></div>
+            </div>
             <div class="form-row"><label>标签（可选）<input id="equationLabel" placeholder="eq:energy" /></label><label>形式<select id="equationMode"><option value="equation">带编号 (equation)</option><option value="align">多行对齐 (align)</option><option value="display">不编号 (\\[ \\])</option><option value="inline">行内公式 ($ $)</option></select></label></div>
             <div class="tool-btn-row">
               <button class="button secondary" id="insertEquation" type="button">插入完整公式环境</button>
               <button class="button subtle" id="insertMathDirect" type="button" title="不包环境，仅把上方公式内容插入当前光标处">仅插入内容</button>
+              <button class="button subtle" id="previewMathBtn" type="button" title="使用项目导言区极速编译预览上方公式">⚡ 预览</button>
             </div>
           </div>
           <div class="tool-card">
             <div class="tool-title">
               <span class="tool-symbol">▦</span>
-              <div><strong>表格</strong><small>支持从 Excel / Numbers / CSV 直接粘贴</small></div>
+              <div><strong>表格</strong><small>支持 Excel 粘贴 · 双向读取编辑</small></div>
               <div class="tool-title-actions">
-                <button type="button" class="mini-action-btn" id="pasteTableBtn" title="从剪贴板读取 Excel / TSV / CSV 表格数据自动填充">📋 粘贴数据</button>
+                <button type="button" class="mini-action-btn" id="loadCursorTableBtn" title="把编辑器光标所在的 tabular 表格读入网格可视化修改">↗ 读光标表</button>
+                <button type="button" class="mini-action-btn" id="formatTableBtn" title="一键对齐光标所在 LaTeX 表格各列的 & 符号">对齐</button>
+                <button type="button" class="mini-action-btn" id="pasteTableBtn" title="从剪贴板读取 Excel / TSV / CSV 表格数据自动填充">📋 粘贴</button>
                 <button type="button" class="mini-action-btn" id="clearTableBtn" title="清空当前表格数据">清空</button>
               </div>
+            </div>
+            <div class="table-edit-banner" id="tableEditBanner" hidden>
+              <span id="tableEditBannerText">正在可视化修改原表格</span>
+              <button type="button" class="mini-action-btn" id="cancelTableEditBtn">退出编辑</button>
             </div>
             <div class="form-row">
               <label>行数<input id="tableRows" type="number" min="1" max="30" value="3" /></label>
@@ -758,6 +1885,7 @@ document.querySelector('#app').innerHTML = `
             </div>
             <div id="tableGrid" class="table-grid" title="在任意单元格内按 ⌘V 可直接粘贴 Excel 多行多列数据"></div>
             <div class="form-row"><label>标题<input id="tableCaption" placeholder="实验结果对比" /></label><label>标签<input id="tableLabel" placeholder="tab:results" /></label></div>
+            <label class="inline-check"><input type="checkbox" id="tableAutoEscape" checked /><span>自动转义单元格中的 % _ & #（保留 $公式$）</span></label>
             <button class="button secondary full" id="insertTable">插入表格</button>
           </div>
           <div class="tool-card"><div class="tool-title"><span class="tool-symbol">▧</span><div><strong>图片</strong><small>导入项目、预览并插入 figure</small></div></div>
@@ -771,20 +1899,74 @@ document.querySelector('#app').innerHTML = `
         </div>
         <div class="inspector-content" id="referencesPane" hidden>
           <div class="pane-intro">
-            <div class="pane-intro-top"><h2>引用与交叉引用</h2><button class="text-button" id="refreshReferences">刷新列表 ↻</button></div>
-            <p>点击条目插入引用到光标处，点右侧 <code>↗</code> 可定位到定义位置。</p>
+            <div class="pane-intro-top">
+              <h2>引用与论文体检</h2>
+              <div class="ref-top-controls">
+                <select id="citeCmdSelect" class="cite-cmd-select" title="点击文献卡片时插入的引用命令" aria-label="默认引用命令">
+                  <option value="cite">\\cite</option>
+                  <option value="citep">\\citep</option>
+                  <option value="citet">\\citet</option>
+                  <option value="parencite">\\parencite</option>
+                  <option value="textcite">\\textcite</option>
+                </select>
+                <button class="text-button" id="refreshReferences">刷新 ↻</button>
+              </div>
+            </div>
+            <p>点击条目插入引用，点右侧 <code>↗</code> 跳定义。支持不离开正文直接导入 BibTeX。</p>
             <div class="bib-quick-add">
-              <span>＋ 新建文献：</span>
-              <button type="button" data-bib-kind="article">期刊论文</button>
-              <button type="button" data-bib-kind="inproceedings">会议论文</button>
-              <button type="button" data-bib-kind="book">书籍</button>
-              <button type="button" data-bib-kind="phdthesis">学位论文</button>
-              <button type="button" data-bib-kind="misc">预印本/网页</button>
+              <button type="button" class="bib-import-trigger" id="toggleBibImportBtn">📋 粘贴 / 导入 BibTeX</button>
+              <button type="button" data-bib-kind="article">＋期刊</button>
+              <button type="button" data-bib-kind="inproceedings">＋会议</button>
+              <button type="button" data-bib-kind="book">＋书籍</button>
+              <button type="button" data-bib-kind="phdthesis">＋学位论文</button>
+              <button type="button" data-bib-kind="misc">＋预印本</button>
+            </div>
+            <div class="bib-import-box" id="bibImportBox" hidden>
+              <div class="bib-import-tabs">
+                <button type="button" class="scope-chip active" data-bib-import-tab="paste">粘贴 BibTeX</button>
+                <button type="button" class="scope-chip" data-bib-import-tab="fetch">🌐 DOI / arXiv</button>
+                <button type="button" class="scope-chip" data-bib-import-tab="form">快速填表</button>
+              </div>
+              <div id="bibImportPastePane">
+                <textarea id="bibImportRaw" rows="5" placeholder="从 Google Scholar / 知网 / Zotero / arXiv 复制一条或多条 @article{...} 粘贴到这里"></textarea>
+              </div>
+              <div id="bibImportFetchPane" hidden>
+                <div class="bib-fetch-row">
+                  <input id="bibFetchInput" type="text" placeholder="粘贴 DOI（如 10.1145/...）或 arXiv 编号/链接（如 1706.03762）" autocomplete="off" />
+                  <button type="button" class="button secondary" id="bibFetchBtn">获取</button>
+                </div>
+                <small class="bib-fetch-hint">仅连接 doi.org 与 export.arxiv.org 拉取元数据，获取后自动填入 BibTeX 供核对与一键插入。</small>
+              </div>
+              <div id="bibImportFormPane" hidden>
+                <div class="form-row">
+                  <label>类型<select id="bibFormType"><option value="article">期刊 (@article)</option><option value="inproceedings">会议 (@inproceedings)</option><option value="book">书籍 (@book)</option><option value="phdthesis">学位论文 (@phdthesis)</option><option value="misc">预印本/网页 (@misc)</option></select></label>
+                  <label>引用 Key<input id="bibFormKey" placeholder="留空自动生成，如 zhang2025" /></label>
+                </div>
+                <label class="bib-field">标题<input id="bibFormTitle" placeholder="论文题目" /></label>
+                <div class="form-row">
+                  <label>作者<input id="bibFormAuthor" placeholder="张三 and 李四" /></label>
+                  <label>年份<input id="bibFormYear" placeholder="2026" value="2026" /></label>
+                </div>
+                <label class="bib-field">期刊 / 会议 / 出版社<input id="bibFormVenue" placeholder="例如：计算机学报 / NeurIPS" /></label>
+              </div>
+              <div class="bib-import-actions">
+                <button type="button" class="button secondary" id="bibImportSaveInsertBtn">保存并插入引用</button>
+                <button type="button" class="button subtle" id="bibImportSaveOnlyBtn">仅存入 .bib</button>
+                <button type="button" class="text-button" id="bibImportCancelBtn">收起</button>
+              </div>
             </div>
             <input type="search" id="referenceSearch" class="search-input" placeholder="搜索文献 key、标题、作者或标签…" />
+            <div class="log-filter-bar ref-filter-bar" id="refFilterBar" hidden>
+              <button type="button" class="scope-chip active" data-ref-filter="all">全部</button>
+              <button type="button" class="scope-chip" data-ref-filter="health">🩺 体检问题</button>
+              <button type="button" class="scope-chip" data-ref-filter="todos">📝 待办</button>
+              <button type="button" class="scope-chip" data-ref-filter="uncited">未引用文献</button>
+              <button type="button" class="scope-chip" data-ref-filter="duplicate">重复标签</button>
+            </div>
           </div>
-          <div class="reference-section"><h3>文献条目 <span id="bibCount">0</span></h3><div id="bibList" class="reference-list"></div></div>
-          <div class="reference-section"><h3>交叉引用 <span id="labelCount">0</span></h3><div id="labelList" class="reference-list"></div></div>
+          <div class="reference-section" id="healthSection" hidden><h3>论文预检与待办 <span id="healthCount">0</span></h3><div id="healthList" class="reference-list"></div></div>
+          <div class="reference-section" id="bibSection"><h3>文献条目 <span id="bibCount">0</span></h3><div id="bibList" class="reference-list"></div></div>
+          <div class="reference-section" id="labelSection"><h3>交叉引用 <span id="labelCount">0</span></h3><div id="labelList" class="reference-list"></div></div>
         </div>
         <div class="inspector-content log-pane" id="logsPane" hidden>
           <div class="pane-intro">
@@ -802,6 +1984,9 @@ document.querySelector('#app').innerHTML = `
               <button type="button" class="scope-chip" data-log-filter="error">仅错误</button>
               <button type="button" class="scope-chip" data-log-filter="warning">仅提示</button>
             </div>
+            <div class="fix-all-diags-bar" id="fixAllDiagsBar" hidden>
+              <button type="button" class="diag-fix-btn fix-all-btn" id="fixAllDiagsBtn">⚡ 一键修复全部可自动修复项</button>
+            </div>
           </div>
           <div id="diagnostics" class="diagnostics"></div>
           <div class="log-heading">原始输出</div><pre id="rawLog">暂无编译记录。</pre>
@@ -813,47 +1998,219 @@ document.querySelector('#app').innerHTML = `
         <button class="modal-close" value="cancel" aria-label="关闭">×</button>
         <h2 id="modalTitle"></h2>
         <p id="modalDescription"></p>
+        <button type="button" class="button secondary" id="chooseFolder" hidden>在 Finder 中选择文件夹…</button>
         <input id="modalInput" autocomplete="off" />
         <div id="modalRecentWrap" class="modal-recent-wrap" hidden></div>
         <div class="modal-actions"><button class="button subtle" value="cancel">取消</button><button class="button primary" id="modalSubmit" value="submit">确定</button></div>
-        <button type="button" class="text-button" id="chooseFolder">用系统窗口选择文件夹</button>
+      </form>
+    </dialog>
+    <dialog class="modal first-paper-dialog" id="firstPaperDialog" aria-labelledby="firstPaperHeading">
+      <form id="firstPaperForm">
+        <h2 id="firstPaperHeading">写第一篇论文</h2>
+        <p>用普通文字写下开头。生成 PDF 后，可以在编辑器里接着写。</p>
+        <label for="paperTitle">论文题目</label>
+        <input id="paperTitle" maxlength="160" required placeholder="例如：校园步行路线观察" />
+        <label for="paperAuthor">作者<span>选填</span></label>
+        <input id="paperAuthor" maxlength="100" autocomplete="name" />
+        <label for="paperBody">正文</label>
+        <textarea id="paperBody" rows="5" maxlength="20000" required aria-describedby="paperBodyHint" placeholder="这篇论文想研究什么问题？"></textarea>
+        <small id="paperBodyHint">段落之间空一行。百分号、下划线等符号可以直接输入。</small>
+        <div class="paper-destination"><span>保存到 <strong id="paperFolder"></strong></span><button type="button" class="text-button" id="changePaperFolder">更换文件夹</button></div>
+        <div id="paperError" class="paper-error" role="alert" hidden></div>
+        <div class="modal-actions">
+          <button type="button" class="button subtle" id="cancelFirstPaper">取消</button>
+          <button type="submit" class="button primary" id="generateFirstPaper">生成论文并预览</button>
+        </div>
       </form>
     </dialog>
     <dialog id="searchModal" class="modal search-modal">
       <div class="search-head">
-        <div class="search-input-row">
-          <input id="searchInput" type="search" placeholder="搜索所有 .tex / .bib 文件… (⌘⇧F)" autocomplete="off" />
-          <button id="searchCase" class="search-flag" type="button" title="区分大小写">Aa</button>
-          <button id="searchRegex" class="search-flag" type="button" title="正则表达式">.*</button>
+        <div class="search-input-col">
+          <div class="search-input-row">
+            <input id="searchInput" type="search" placeholder="搜索所有 .tex / .bib 文件… (⌘⇧F)" autocomplete="off" />
+            <button id="searchCase" class="search-flag" type="button" title="区分大小写">Aa</button>
+            <button id="searchRegex" class="search-flag" type="button" title="正则表达式">.*</button>
+            <button id="searchAllFiles" class="search-flag" type="button" title="将扫描上限从 200 放宽到 2000 个文件">全量</button>
+            <button id="searchReplaceToggle" class="search-flag" type="button" title="展开/收起跨文件批量替换">替换</button>
+          </div>
+          <div class="search-replace-row" id="searchReplaceRow" hidden>
+            <input id="searchReplaceInput" type="text" placeholder="替换为…（替换当前检索结果中的所有匹配文件）" autocomplete="off" />
+            <button id="searchReplaceAllBtn" class="button secondary search-replace-btn" type="button">全部替换</button>
+          </div>
         </div>
         <button class="modal-close search-close" type="button" id="searchClose" aria-label="关闭搜索">×</button>
       </div>
       <div class="search-meta" id="searchMeta">输入关键词开始搜索，回车或点击结果可跳转到对应行。</div>
       <div class="search-results" id="searchResults"></div>
-      <div class="search-footer"><kbd>⏎</kbd> 打开 <span>·</span> <kbd>↑↓</kbd> 选择 <span>·</span> <kbd>Esc</kbd> 关闭 <span id="searchTruncated"></span></div>
+      <div class="search-footer"><kbd>⏎</kbd> 打开 <span>·</span> <kbd>↑↓</kbd> 选择 <span>·</span> <kbd>Esc</kbd> 关闭 <span id="searchTruncated"></span><button type="button" class="search-expand-btn" id="searchExpandAllBtn" hidden>扫描全部文件 (≤2000)</button></div>
     </dialog>
     <dialog id="quickOpenModal" class="modal search-modal quick-open-modal">
       <div class="search-head">
         <div class="search-input-row">
-          <input id="quickOpenInput" type="search" placeholder="输入文件名或章节标题快速跳转… (⌘P)" autocomplete="off" />
+          <input id="quickOpenInput" type="search" placeholder="搜文件/章节，或输入 >命令 · @文献 · #标签 · :行号 (⌘P / ⌘K)" autocomplete="off" />
         </div>
         <button class="modal-close search-close" type="button" id="quickOpenClose" aria-label="关闭快速跳转">×</button>
       </div>
       <div class="search-results" id="quickOpenResults"></div>
-      <div class="search-footer"><kbd>⏎</kbd> 跳转 <span>·</span> <kbd>↑↓</kbd> 选择 <span>·</span> <kbd>Esc</kbd> 关闭</div>
+      <div class="search-footer"><kbd>></kbd> 命令 <span>·</span> <kbd>@</kbd> 插引用 <span>·</span> <kbd>#</kbd> 插标签 <span>·</span> <kbd>:</kbd> 跳行 <span>·</span> <kbd>⏎</kbd> 执行</div>
     </dialog>
+    <dialog id="shortcutsModal" class="modal shortcuts-modal">
+      <div class="shortcuts-head">
+        <div>
+          <h2>快捷键与 LaTeX 写作技巧</h2>
+          <p>所有文件只保存在本机项目目录，编译中间产物隔离在 <code>.latex-tools/build/</code>。</p>
+        </div>
+        <button class="modal-close" type="button" id="shortcutsClose" aria-label="关闭快捷键面板">×</button>
+      </div>
+      <div class="shortcuts-grid">
+        <section class="shortcut-group">
+          <h3>编译与正反向定位</h3>
+          <div class="shortcut-row"><span>全文编译更新 PDF</span><kbd>⌘ ↵</kbd></div>
+          <div class="shortcut-row"><span>极速预览选段（无选区自动识别公式/表格）</span><kbd>⌘ L</kbd></div>
+          <div class="shortcut-row"><span>单行极速编译预览</span><kbd>⌘ 双击该行</kbd></div>
+          <div class="shortcut-row"><span>光标位置正向定位 PDF</span><kbd>⌘ J</kbd></div>
+          <div class="shortcut-row"><span>PDF 反向定位 LaTeX 源码</span><kbd>双击 PDF 页面</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>全篇导航、命令与标签页</h3>
+          <div class="shortcut-row"><span>超级命令面板（&gt;命令 / @引用 / #标签）</span><kbd>⌘ K</kbd></div>
+          <div class="shortcut-row"><span>快速打开文件、章节或跳行（:行号）</span><kbd>⌘ P</kbd></div>
+          <div class="shortcut-row"><span>切换已打开的文件标签页</span><kbd>⌘ ⌥ ←/→</kbd></div>
+          <div class="shortcut-row"><span>跨文件全文搜索与批量替换</span><kbd>⌘ ⇧ F</kbd></div>
+          <div class="shortcut-row"><span>悬停预览 / ⌘单击跳转定义</span><kbd>悬停 · ⌘单击</kbd></div>
+          <div class="shortcut-row"><span>跳到下一处编译错误/提示</span><kbd>⌘ ⇧ E</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>LaTeX 流畅输入</h3>
+          <div class="shortcut-row"><span>保存到磁盘</span><kbd>⌘ S</kbd></div>
+          <div class="shortcut-row"><span>加粗 / 斜体 / 行内公式</span><kbd>⌘B · ⌘I · ⌘M</kbd></div>
+          <div class="shortcut-row"><span>选中文字自动包裹符号</span><kbd>$ · { · ( · [</kbd></div>
+          <div class="shortcut-row"><span>切换 % 注释（保持选区）</span><kbd>⌘ /</kbd></div>
+          <div class="shortcut-row"><span>跳入下一花括号或跳出括号</span><kbd>Tab</kbd></div>
+          <div class="shortcut-row"><span>自动闭合 \\begin 并续写 \\item</span><kbd>Enter</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>专注布局与审阅</h3>
+          <div class="shortcut-row"><span>专注写作模式（隐藏两侧栏）</span><kbd>⌘ ⇧ \\</kbd></div>
+          <div class="shortcut-row"><span>折叠 / 展开左侧栏</span><kbd>⌘ \\</kbd></div>
+          <div class="shortcut-row"><span>恢复默认左右分栏比例</span><kbd>双击分栏线</kbd></div>
+          <div class="shortcut-row"><span>在当前文件中查找替换</span><kbd>⌘ F</kbd></div>
+          <div class="shortcut-row"><span>文件右键菜单（插 \\input / 重命名 / 删除）</span><kbd>右键文件</kbd></div>
+          <div class="shortcut-row"><span>全篇同步重命名标签或文献键</span><kbd>F2</kbd></div>
+          <div class="shortcut-row"><span>打开 / 关闭本速查面板</span><kbd>⌘ ?</kbd></div>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="snapshotModal" class="modal studio-modal snapshot-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🕒 版本快照与逐行对比</h2>
+          <p>纯本地保存在 <code>.latex-tools/snapshots/</code>，不依赖 Git、不污染源码目录；恢复前自动创建安全备份。</p>
+        </div>
+        <button class="modal-close" type="button" id="snapshotClose" aria-label="关闭版本快照">×</button>
+      </div>
+      <div class="snapshot-create-row">
+        <input id="snapshotLabelInput" type="text" maxlength="80" placeholder="给当前版本起个名字，例如：修改实验章节前 / 投稿初稿" autocomplete="off" />
+        <button type="button" class="button primary" id="createSnapshotBtn">＋ 保存快照</button>
+      </div>
+      <div class="snapshot-body">
+        <div class="snapshot-list-pane">
+          <div class="snapshot-pane-title">历史快照 <span id="snapshotCount">0</span></div>
+          <div id="snapshotList" class="snapshot-list"></div>
+        </div>
+        <div class="snapshot-diff-pane">
+          <div class="snapshot-diff-head">
+            <div class="snapshot-files-pills" id="snapshotFilesPills"></div>
+            <div class="snapshot-diff-actions" id="snapshotDiffActions" hidden>
+              <button type="button" class="button subtle" id="restoreSingleFileBtn">仅恢复此文件</button>
+              <button type="button" class="button secondary" id="restoreWholeSnapBtn">恢复整份快照</button>
+            </div>
+          </div>
+          <div id="snapshotDiffView" class="snapshot-diff-view">
+            <div class="tree-empty">点击左侧任意快照即可查看各文件逐行红绿差异对比。</div>
+          </div>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="renameSymbolModal" class="modal studio-modal rename-symbol-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2 id="renameSymbolTitle">✎ 全篇同步重命名</h2>
+          <p id="renameSymbolDesc">原子更新全项目所有 \\label / \\ref / \\eqref / \\cite 引用位置（自动忽略注释并先存安全快照）。</p>
+        </div>
+        <button class="modal-close" type="button" id="renameSymbolClose" aria-label="关闭重命名窗口">×</button>
+      </div>
+      <div class="rename-symbol-form">
+        <div class="form-row">
+          <label>类型<select id="renameSymbolKind"><option value="label">交叉引用标签 (\\label / \\ref)</option><option value="cite">参考文献键 (.bib / \\cite)</option></select></label>
+          <label>原名称<input id="renameSymbolFrom" type="text" autocomplete="off" placeholder="eq:old" /></label>
+          <label>新名称<input id="renameSymbolTo" type="text" autocomplete="off" placeholder="eq:new" /></label>
+        </div>
+        <div id="renameSymbolWarning" class="paper-error" hidden></div>
+        <div id="renameSymbolPreview" class="rename-symbol-preview">输入新名称即可实时预览影响的文件与行号。</div>
+        <div class="modal-actions">
+          <button type="button" class="button subtle" id="renameSymbolCancel">取消</button>
+          <button type="button" class="button primary" id="renameSymbolApply" disabled>确认全篇重命名</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="preambleModal" class="modal studio-modal preamble-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>⚙ 导言区与常用学术宏包管理</h2>
+          <p id="preambleModalSub">管理当前编译主文件导言区已加载的 <code>\\usepackage</code> 宏包，一键启用或移除（可用 ⌘Z 撤销）。</p>
+        </div>
+        <button class="modal-close" type="button" id="preambleClose" aria-label="关闭导言区管理">×</button>
+      </div>
+      <div id="preamblePackagesGrid" class="preamble-grid"></div>
+    </dialog>
+    <dialog id="exportModal" class="modal studio-modal export-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>📦 投稿打包与单文件合并</h2>
+          <p>自动排除 <code>.latex-tools/</code> 与隐藏临时文件，适合直接上传 arXiv、IEEE、期刊系统或查重平台。</p>
+        </div>
+        <button class="modal-close" type="button" id="exportClose" aria-label="关闭投稿打包">×</button>
+      </div>
+      <div class="export-cards">
+        <section class="export-card">
+          <h3>方式一：一键打包投稿源码 (.zip)</h3>
+          <p>打包项目内全部 .tex / .bib / .sty / .cls 与图片资源（支持中文文件名 UTF-8 编码）。</p>
+          <label class="inline-check"><input type="checkbox" id="exportIncludePdf" checked /><span>一并包含当前主文件编译生成的终版 PDF</span></label>
+          <div class="export-card-actions">
+            <button type="button" class="button primary" id="downloadZipBundleBtn">⬇ 下载投稿源码 .zip</button>
+          </div>
+        </section>
+        <section class="export-card">
+          <h3>方式二：递归合并为单文件 (.tex)</h3>
+          <p>从主文件出发，自动展开所有 <code>\\input</code> 与 <code>\\include</code> 子章节，便于单文件投稿或字数核验。</p>
+          <label class="inline-check"><input type="checkbox" id="exportStripComments" /><span>去除 <code>%</code> 注释行（保留 <code>%!TEX</code> 指令）</span></label>
+          <div class="export-card-actions">
+            <button type="button" class="button secondary" id="generateFlattenBtn">生成合并预览</button>
+            <button type="button" class="button subtle" id="copyFlattenedBtn" disabled>复制全文</button>
+            <button type="button" class="button subtle" id="downloadFlattenedBtn" disabled>下载单文件 .tex</button>
+          </div>
+          <div id="flattenMeta" class="flatten-meta" hidden></div>
+          <textarea id="flattenPreview" class="flatten-preview" rows="9" readonly hidden></textarea>
+        </section>
+      </div>
+    </dialog>
+    <div id="fileContextMenu" class="context-menu" role="menu" hidden></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>`;
 
 const $ = selector => document.querySelector(selector);
 const editor = new EditorView({ state: EditorState.create({ doc: '', extensions }), parent: $('#editor') });
 let modalAction = null;
+let modalFolderAction = null;
 let toastTimer = null;
 let tableData = [];
 let pdfDocument = null;
 let pdfLoadedUrl = null;
 // 当前已加载文档的「来源 + 内容指纹」，判断要不要真的重新取一份 PDF
 let pdfLoadedToken = null;
+// 区分同一篇文档重编译（保留页码和滚动位置）与切换主文件/项目/选段（回到第 1 页）
+let pdfLoadedSource = null;
 let pdfCanvasPages = new Set();
 let pdfCanvasBytes = 0;
 // 连续模式下的页距，滚动时用它 O(1) 反推当前页
@@ -868,6 +2225,7 @@ let pdfRenderTasks = new Map();
 let pdfGeneration = 0;
 let resizeFrame = null;
 let openFileToken = 0;
+let projectVersion = 0;
 const fileSessions = new Map();
 // 每个文件最多一个在途 PUT，重复的保存请求复用同一个 Promise
 const saveInFlight = new Map();
@@ -881,9 +2239,291 @@ function applyEditorFontSize() {
   $('#fontLarger').disabled = state.editorFontSize >= 20;
 }
 
+function applyTheme(themeName = state.theme) {
+  const next = ['light', 'sepia', 'dark'].includes(themeName) ? themeName : 'light';
+  state.theme = next;
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('yantai:theme', next); } catch {}
+  document.querySelectorAll('#themePills [data-theme-choice]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.themeChoice === next);
+  });
+}
+
+function applyPdfPaperFilter(enabled = state.pdfPaperFilter) {
+  state.pdfPaperFilter = Boolean(enabled);
+  try { localStorage.setItem('yantai:pdfPaperFilter', state.pdfPaperFilter ? '1' : '0'); } catch {}
+  const stage = $('#pdfStage');
+  if (stage) stage.classList.toggle('paper-filter', state.pdfPaperFilter);
+  const toggle = $('#pdfPaperFilterToggle');
+  if (toggle) toggle.checked = state.pdfPaperFilter;
+}
+
 $('#autoSaveToggle').checked = state.autoSave;
 $('#autoCompileToggle').checked = state.autoCompile;
+$('#autoSyncToggle').checked = state.autoSyncPdf;
+$('#liveMathToggle').checked = state.liveMathEnabled;
+$('#pdfPaperFilterToggle').checked = state.pdfPaperFilter;
+$('#autoSnapshotToggle').checked = state.autoSnapshotOnCompile;
+$('#citeCmdSelect').value = state.citeCommand;
+$('#tableAutoEscape').checked = state.tableAutoEscape;
 applyEditorFontSize();
+applyTheme(state.theme);
+applyPdfPaperFilter(state.pdfPaperFilter);
+
+// =========================================================================
+// Live KaTeX Math Preview Bar (zero-latency cursor math detection)
+// =========================================================================
+const liveMathEnvNames = new Set(['equation', 'align', 'gather', 'multline', 'eqnarray', 'flalign', 'alignat']);
+let liveMathTimer = null;
+let liveMathLastSignature = '';
+let liveMathDismissedAtLine = -1;
+
+function extractMathAtCursor(doc, pos) {
+  if (!doc || !state.activeFile?.endsWith('.tex')) return null;
+  const curLine = doc.lineAt(pos);
+  const curNum = curLine.number;
+
+  // 1. Check enclosing math environments (\begin{equation/align/...} ... \end{...}) within ±25 lines
+  const minLine = Math.max(1, curNum - 25);
+  const maxLine = Math.min(doc.lines, curNum + 25);
+  let openLine = -1;
+  let openEnv = '';
+  for (let ln = curNum; ln >= minLine; ln--) {
+    const clean = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+    if (ln < curNum && /\\end\{[A-Za-z]+\*?\}/.test(clean)) break;
+    const m = clean.match(/\\begin\{([A-Za-z]+)(\*?)\}/);
+    if (m && liveMathEnvNames.has(m[1])) {
+      openLine = ln;
+      openEnv = m[1] + (m[2] || '');
+      break;
+    }
+  }
+  if (openLine > 0) {
+    const endRe = new RegExp(`\\\\end\\{${openEnv.replace('*', '\\*')}\\}`);
+    let closeLine = -1;
+    for (let ln = curNum; ln <= maxLine; ln++) {
+      const clean = doc.line(ln).text.replace(/(?<!\\)%.*/, '');
+      if (endRe.test(clean)) { closeLine = ln; break; }
+    }
+    if (closeLine >= openLine) {
+      const lines = [];
+      for (let ln = openLine; ln <= closeLine; ln++) lines.push(doc.line(ln).text);
+      const full = lines.join('\n');
+      const inner = full
+        .replace(new RegExp(`^[\\s\\S]*?\\\\begin\\{${openEnv.replace('*', '\\*')}\\}`), '')
+        .replace(new RegExp(`\\\\end\\{${openEnv.replace('*', '\\*')}\\}[\\s\\S]*$`), '')
+        .trim();
+      if (inner) return { tex: inner, displayMode: true, envName: openEnv, label: `∑ ${openEnv}` };
+    }
+  }
+
+  // 2. Check enclosing $$ ... $$ or \[ ... \] within ±12 lines
+  const winStart = doc.line(Math.max(1, curNum - 12)).from;
+  const winEnd = doc.line(Math.min(doc.lines, curNum + 12)).to;
+  const windowText = doc.sliceString(winStart, winEnd);
+  const relPos = pos - winStart;
+
+  // Check \[ ... \]
+  const openBracket = windowText.lastIndexOf('\\[', relPos);
+  if (openBracket >= 0) {
+    const closeBefore = windowText.lastIndexOf('\\]', relPos);
+    if (closeBefore < openBracket) {
+      const closeBracket = windowText.indexOf('\\]', openBracket + 2);
+      if (closeBracket >= relPos) {
+        const tex = windowText.slice(openBracket + 2, closeBracket).trim();
+        if (tex) return { tex, displayMode: true, envName: '', label: '∑ 行间公式' };
+      }
+    }
+  }
+
+  // Check $$ ... $$
+  const ddMatches = [];
+  for (let i = 0; i < windowText.length - 1; i++) {
+    if (windowText[i] === '\\') { i++; continue; }
+    if (windowText[i] === '$' && windowText[i + 1] === '$') { ddMatches.push(i); i++; }
+  }
+  for (let i = 0; i + 1 < ddMatches.length; i += 2) {
+    if (relPos >= ddMatches[i] && relPos <= ddMatches[i + 1] + 2) {
+      const tex = windowText.slice(ddMatches[i] + 2, ddMatches[i + 1]).trim();
+      if (tex) return { tex, displayMode: true, envName: '', label: '∑ 行间公式' };
+    }
+  }
+
+  // 3. Check inline $ ... $ or \( ... \) on current line (outside % comment)
+  const rawLine = curLine.text;
+  let commentAt = rawLine.length;
+  for (let i = 0; i < rawLine.length; i++) {
+    if (rawLine[i] === '\\') { i++; continue; }
+    if (rawLine[i] === '%') { commentAt = i; break; }
+  }
+  const linePos = pos - curLine.from;
+  if (linePos > commentAt) return null;
+  const codeLine = rawLine.slice(0, commentAt);
+
+  // Check \( ... \)
+  const openParen = codeLine.lastIndexOf('\\(', linePos);
+  if (openParen >= 0 && codeLine.lastIndexOf('\\)', linePos) < openParen) {
+    const closeParen = codeLine.indexOf('\\)', openParen + 2);
+    if (closeParen >= linePos) {
+      const tex = codeLine.slice(openParen + 2, closeParen).trim();
+      if (tex) return { tex, displayMode: false, envName: '', label: '∑ 行内公式' };
+    }
+  }
+
+  // Check single $ ... $
+  const singleDollars = [];
+  for (let i = 0; i < codeLine.length; i++) {
+    if (codeLine[i] === '\\') { i++; continue; }
+    if (codeLine[i] === '$') {
+      if (codeLine[i + 1] === '$') { i++; continue; }
+      singleDollars.push(i);
+    }
+  }
+  for (let i = 0; i + 1 < singleDollars.length; i += 2) {
+    if (linePos >= singleDollars[i] && linePos <= singleDollars[i + 1] + 1) {
+      const tex = codeLine.slice(singleDollars[i] + 1, singleDollars[i + 1]).trim();
+      if (tex) return { tex, displayMode: false, envName: '', label: '∑ 行内公式' };
+    }
+  }
+  return null;
+}
+
+function updateLiveMathPreview() {
+  const bar = $('#liveMathBar');
+  if (!bar) return;
+  if (!state.liveMathEnabled || !state.activeFile?.endsWith('.tex')) {
+    bar.hidden = true;
+    liveMathLastSignature = '';
+    return;
+  }
+  const head = editor.state.selection.main.head;
+  const curLine = editor.state.doc.lineAt(head).number;
+  if (liveMathDismissedAtLine > 0 && liveMathDismissedAtLine !== curLine) {
+    liveMathDismissedAtLine = -1;
+  }
+  if (liveMathDismissedAtLine === curLine) {
+    bar.hidden = true;
+    return;
+  }
+  const math = extractMathAtCursor(editor.state.doc, head);
+  if (!math) {
+    bar.hidden = true;
+    liveMathLastSignature = '';
+    return;
+  }
+  const sig = `${math.displayMode ? 'D' : 'I'}|${math.envName}|${math.tex}`;
+  bar.hidden = false;
+  $('#liveMathBadge').textContent = math.label;
+  if (sig === liveMathLastSignature) return;
+  liveMathLastSignature = sig;
+  void renderKatexInto($('#liveMathRender'), math.tex, { displayMode: math.displayMode, envName: math.envName });
+}
+
+function scheduleLiveMathPreview() {
+  clearTimeout(liveMathTimer);
+  liveMathTimer = setTimeout(updateLiveMathPreview, 75);
+}
+
+// =========================================================================
+// Floating Selection Mini-Toolbar (Typora/Notion style)
+// =========================================================================
+let selectionToolbarTimer = null;
+
+function hideSelectionToolbar() {
+  clearTimeout(selectionToolbarTimer);
+  const bar = $('#selectionToolbar');
+  if (bar) bar.hidden = true;
+}
+
+function updateSelectionToolbar() {
+  const bar = $('#selectionToolbar');
+  const wrap = document.querySelector('.editor-wrap');
+  if (!bar || !wrap || !state.activeFile?.endsWith('.tex')) { hideSelectionToolbar(); return; }
+  const range = editor.state.selection.main;
+  if (range.empty || range.to - range.from > 4000) { hideSelectionToolbar(); return; }
+  const startCoords = editor.coordsAtPos(range.from);
+  const endCoords = editor.coordsAtPos(range.to);
+  if (!startCoords || !endCoords) { hideSelectionToolbar(); return; }
+  const wrapRect = wrap.getBoundingClientRect();
+  const midX = ((startCoords.left + endCoords.right) / 2) - wrapRect.left;
+  const topY = Math.min(startCoords.top, endCoords.top) - wrapRect.top;
+  bar.hidden = false;
+  const barWidth = bar.offsetWidth || 220;
+  const clampedLeft = Math.max(10, Math.min(wrapRect.width - barWidth - 10, midX - barWidth / 2));
+  const clampedTop = topY >= 46 ? topY - 40 : Math.min(wrapRect.height - 46, Math.max(startCoords.bottom, endCoords.bottom) - wrapRect.top + 8);
+  bar.style.left = `${Math.round(clampedLeft)}px`;
+  bar.style.top = `${Math.round(clampedTop)}px`;
+}
+
+function scheduleSelectionToolbar() {
+  clearTimeout(selectionToolbarTimer);
+  const range = editor.state.selection.main;
+  if (range.empty) { hideSelectionToolbar(); return; }
+  selectionToolbarTimer = setTimeout(updateSelectionToolbar, 140);
+}
+
+// =========================================================================
+// Live Section Breadcrumb (shows current section hierarchy at cursor)
+// =========================================================================
+let breadcrumbTimer = null;
+let lastBreadcrumbSig = '';
+
+function updateSectionBreadcrumb() {
+  const bar = $('#sectionBreadcrumb');
+  if (!bar) return;
+  if (!state.activeFile?.endsWith('.tex')) {
+    bar.hidden = true;
+    lastBreadcrumbSig = '';
+    return;
+  }
+  const curLine = editor.state.doc.lineAt(editor.state.selection.main.head).number;
+  const headings = state.outline.length ? state.outline : [];
+  if (!headings.length) {
+    bar.hidden = true;
+    lastBreadcrumbSig = '';
+    return;
+  }
+  const chain = [];
+  for (const h of headings) {
+    if (h.line > curLine) break;
+    while (chain.length && chain[chain.length - 1].level >= h.level) chain.pop();
+    chain.push(h);
+  }
+  if (!chain.length) {
+    bar.hidden = true;
+    lastBreadcrumbSig = '';
+    return;
+  }
+  const sig = `${state.activeFile}|${chain.map(c => `${c.line}:${c.title}`).join('>')}`;
+  if (sig === lastBreadcrumbSig && !bar.hidden) return;
+  lastBreadcrumbSig = sig;
+  bar.hidden = false;
+  bar.replaceChildren();
+  const fileCrumb = document.createElement('button');
+  fileCrumb.type = 'button';
+  fileCrumb.className = 'breadcrumb-item file';
+  fileCrumb.textContent = state.activeFile.split('/').pop();
+  fileCrumb.title = `跳回 ${state.activeFile} 顶部`;
+  fileCrumb.addEventListener('click', () => jumpToLine(1));
+  bar.append(fileCrumb);
+  for (const item of chain) {
+    const sep = document.createElement('span');
+    sep.className = 'breadcrumb-sep';
+    sep.textContent = '›';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'breadcrumb-item';
+    btn.textContent = item.title;
+    btn.title = `跳转到第 ${item.line} 行`;
+    btn.addEventListener('click', () => jumpToLine(item.line));
+    bar.append(sep, btn);
+  }
+}
+
+function scheduleSectionBreadcrumb() {
+  clearTimeout(breadcrumbTimer);
+  breadcrumbTimer = setTimeout(updateSectionBreadcrumb, 90);
+}
 
 // 换文档时用 oldState 复用 history / 面板 / 扩展状态，撤销栈不至于整篇作废；
 // 选区与滚动位置只在仍处于同一文件时按字符偏移近似恢复。
@@ -902,11 +2542,14 @@ function setDoc(content, { keepView = false } = {}) {
     requestAnimationFrame(() => { editor.scrollDOM.scrollTop = scrollTop; });
   }
   state.dirty = false;
-  statsCache.valid = false;
+  statsCache.doc = null;
   $('#conflictBar').hidden = true;
   updateOutline();
   refreshEditorDiagnostics();
   renderCursorPosition();
+  scheduleLiveMathPreview();
+  scheduleSectionBreadcrumb();
+  hideSelectionToolbar();
 }
 
 function notify(message, kind = 'info') {
@@ -974,12 +2617,47 @@ function send(url, method, data, options = {}) {
 }
 
 function toggleSidebar() {
-  state.sidebarCollapsed = !state.sidebarCollapsed;
+  if (state.focusMode) {
+    toggleFocusMode(false);
+    state.sidebarCollapsed = false;
+  } else {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+  }
   $('#workspace').classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
   $('#toggleSidebar').setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
   if (pdfDocument) {
     cancelAnimationFrame(resizeFrame);
     resizeFrame = requestAnimationFrame(() => renderPdfView(pdfGeneration, { preserveScroll: true }));
+  }
+}
+
+function toggleFocusMode(force) {
+  const next = force == null ? !state.focusMode : Boolean(force);
+  state.focusMode = next;
+  $('#workspace').classList.toggle('focus-writing', next);
+  const btn = $('#focusModeBtn');
+  if (btn) {
+    btn.classList.toggle('active', next);
+    btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+    btn.textContent = next ? '退出专注' : '专注';
+  }
+  if (!next && pdfDocument) {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => renderPdfView(pdfGeneration, { preserveScroll: true }));
+  }
+}
+
+function toggleShortcutsModal(force) {
+  const modal = $('#shortcutsModal');
+  if (!modal) return;
+  const shouldOpen = force == null ? !modal.open : Boolean(force);
+  if (shouldOpen) {
+    if ($('#searchModal').open) $('#searchModal').close();
+    if ($('#quickOpenModal').open) $('#quickOpenModal').close();
+    modal.showModal();
+  } else if (modal.open) {
+    modal.close();
+    editor.focus();
   }
 }
 
@@ -1098,16 +2776,18 @@ function renderRecentProjects() {
   buildList($('#modalRecentWrap'), true);
 }
 
-function showModal({ title, description, value = '', placeholder = '', submit = '确定', choose = false, action }) {
+function showModal({ title, description, value = '', placeholder = '', submit = '确定', choose = false, action, pickFolder = () => openProject(null, true) }) {
   $('#modalTitle').textContent = title;
   $('#modalDescription').textContent = description;
   $('#modalInput').value = value;
   $('#modalInput').placeholder = placeholder;
+  $('#modalInput').setAttribute('aria-label', title);
   $('#modalSubmit').textContent = submit;
   $('#chooseFolder').hidden = !choose;
   if (choose) renderRecentProjects();
   else $('#modalRecentWrap').hidden = true;
   modalAction = action;
+  modalFolderAction = pickFolder;
   $('#modal').showModal();
   $('#modalInput').focus();
 }
@@ -1124,6 +2804,345 @@ function askProject() {
   });
 }
 
+// Keep a project-local bookmark in this browser. The document itself stays on disk.
+function rememberWritingPosition() {
+  if (!state.projectRoot || !state.activeFile) return;
+  const head = editor.state.selection.main.head;
+  const line = editor.state.doc.lineAt(head);
+  try {
+    localStorage.setItem(`yantai:position:${state.projectRoot}`, JSON.stringify({
+      file: state.activeFile, line: line.number, column: head - line.from
+    }));
+  } catch {}
+}
+
+function lastWritingPosition() {
+  try {
+    const mark = JSON.parse(localStorage.getItem(`yantai:position:${state.projectRoot}`));
+    if (Number.isSafeInteger(mark?.line) && mark.line > 0 && Number.isSafeInteger(mark.column) && mark.column >= 0
+      && state.files.some(item => item.type === 'text' && item.path === mark.file)) return mark;
+  } catch {}
+  return null;
+}
+
+function loadStoredTabs(root) {
+  if (!root) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(`yantai:tabs:${root}`) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(p => typeof p === 'string' && state.files.some(f => f.path === p && f.type === 'text')).slice(0, 12);
+  } catch { return []; }
+}
+
+function saveStoredTabs() {
+  if (!state.projectRoot) return;
+  try { localStorage.setItem(`yantai:tabs:${state.projectRoot}`, JSON.stringify(state.openTabs.slice(0, 12))); } catch {}
+}
+
+function addOpenTab(filePath) {
+  if (!filePath || !state.files.some(f => f.path === filePath && f.type === 'text')) return;
+  if (!state.openTabs.includes(filePath)) {
+    state.openTabs.push(filePath);
+    if (state.openTabs.length > 12) {
+      const idx = state.openTabs.findIndex(p => p !== state.activeFile && p !== filePath);
+      if (idx >= 0) state.openTabs.splice(idx, 1);
+    }
+    saveStoredTabs();
+  }
+  renderOpenTabs();
+}
+
+async function closeOpenTab(filePath) {
+  const idx = state.openTabs.indexOf(filePath);
+  if (idx < 0) return;
+  if (filePath === state.activeFile && state.dirty && !(await saveFile())) return;
+  state.openTabs.splice(idx, 1);
+  saveStoredTabs();
+  if (filePath === state.activeFile) {
+    const fallback = state.openTabs[Math.min(idx, state.openTabs.length - 1)] || state.rootFile || state.files.find(f => f.type === 'text')?.path || null;
+    if (fallback && fallback !== filePath) {
+      await openFile(fallback);
+    } else {
+      state.activeFile = null;
+      state.mtimeMs = null;
+      setDoc('');
+      renderTree(); renderFileStatus();
+    }
+  }
+  renderOpenTabs();
+}
+
+function cycleOpenTab(delta) {
+  if (state.openTabs.length < 2) return;
+  const idx = state.openTabs.indexOf(state.activeFile);
+  const next = state.openTabs[(idx + delta + state.openTabs.length) % state.openTabs.length];
+  if (next && next !== state.activeFile) openFile(next);
+}
+
+function renderOpenTabs() {
+  const bar = $('#openTabsBar');
+  if (!bar) return;
+  state.openTabs = state.openTabs.filter(p => state.files.some(f => f.path === p && f.type === 'text'));
+  if (!state.projectRoot || state.openTabs.length < 2) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  bar.replaceChildren();
+  const fragment = document.createDocumentFragment();
+  for (const filePath of state.openTabs) {
+    const isActive = filePath === state.activeFile;
+    const item = document.createElement('div');
+    item.className = 'open-tab' + (isActive ? ' active' : '');
+    item.dataset.tabPath = filePath;
+    item.title = filePath;
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'open-tab-btn';
+    openBtn.setAttribute('role', 'tab');
+    openBtn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    const name = document.createElement('span');
+    name.className = 'open-tab-name';
+    name.textContent = filePath.split('/').pop();
+    openBtn.append(name);
+    if (isActive && state.dirty) {
+      const dirtyDot = document.createElement('span');
+      dirtyDot.className = 'open-tab-dirty';
+      dirtyDot.textContent = '●';
+      openBtn.append(dirtyDot);
+    }
+    const diags = fileDiagnostics.get(filePath) || [];
+    if (diags.length) {
+      const diagDot = document.createElement('span');
+      diagDot.className = 'tree-diag-dot ' + (diags.some(d => d.kind === 'error') ? 'error' : 'warning');
+      openBtn.append(diagDot);
+    }
+    openBtn.addEventListener('click', () => openFile(filePath));
+    openBtn.addEventListener('auxclick', e => { if (e.button === 1) { e.preventDefault(); closeOpenTab(filePath); } });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'open-tab-close';
+    closeBtn.title = `关闭 ${filePath}`;
+    closeBtn.setAttribute('aria-label', `关闭 ${filePath}`);
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', e => { e.stopPropagation(); closeOpenTab(filePath); });
+
+    item.append(openBtn, closeBtn);
+    fragment.append(item);
+  }
+  bar.append(fragment);
+  bar.querySelector('.open-tab.active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+}
+
+async function restoreExistingPdf(version, rootFile) {
+  if (!rootFile || !state.projectRoot) return;
+  try {
+    const info = await request(`/api/pdf/info?rootFile=${encodeURIComponent(rootFile)}`);
+    if (version !== projectVersion || rootFile !== state.rootFile || state.compiling || state.pdfUrl) return;
+    if (!info?.available || !info.pdfUrl) return;
+    state.pdfUrl = info.pdfUrl;
+    state.pdfFingerprint = info.pdfFingerprint;
+    state.pdfStale = false;
+    state.result = {
+      ok: true,
+      restored: true,
+      mtimeMs: info.mtimeMs,
+      diagnostics: [],
+      diagnosticsTotal: 0,
+      diagnosticsTruncated: false,
+      pdfAvailable: true,
+      pdfFresh: true,
+      pdfStale: false,
+      synctexAvailable: Boolean(info.synctexAvailable),
+      pdfFingerprint: info.pdfFingerprint,
+      pdfUrl: info.pdfUrl,
+      output: ''
+    };
+    renderResult({ keepPdf: false });
+  } catch {
+    // No previous build or unreadable; leave preview empty cleanly.
+  }
+}
+
+function closeFileContextMenu() {
+  const menu = $('#fileContextMenu');
+  if (menu) { menu.hidden = true; menu.replaceChildren(); }
+}
+
+function insertFileReference(filePath) {
+  if (!state.activeFile?.endsWith('.tex')) {
+    notify('请先在编辑器中打开一个 .tex 文件', 'info');
+    return;
+  }
+  const item = state.files.find(f => f.path === filePath);
+  if (!item) return;
+  if (item.type === 'image') {
+    insertSnippet(figureSnippet(filePath));
+    notify(`已插入图片框 ${filePath}`, 'success');
+    return;
+  }
+  if (filePath.endsWith('.tex')) {
+    const target = filePath.replace(/\.tex$/i, '');
+    insertSnippet(`\\input{${target}}\n`);
+    notify(`已插入 \\input{${target}}`, 'success');
+    return;
+  }
+  if (filePath.endsWith('.bib')) {
+    const target = filePath.replace(/\.bib$/i, '');
+    insertSnippet(`\\bibliography{${target}}\n`);
+    notify(`已插入 \\bibliography{${target}}`, 'success');
+  }
+}
+
+async function renameProjectFile(fromPath) {
+  if (!state.projectRoot || !fromPath) return;
+  if (state.compiling) { notify('编译正在进行，请稍候再重命名文件', 'error'); return; }
+  if (fromPath === state.activeFile && state.dirty && !(await saveFile())) return;
+  showModal({
+    title: '重命名 / 移动文件',
+    description: `将 ${fromPath} 改为新路径（支持移动到子目录，例如 sections/new.tex）。`,
+    value: fromPath,
+    placeholder: fromPath,
+    submit: '确认重命名',
+    action: async rawTo => {
+      const toPath = rawTo.trim();
+      if (!toPath || toPath === fromPath) return;
+      try {
+        const res = await send('/api/file/rename', 'POST', { from: fromPath, to: toPath });
+        state.files = res.files || (await request('/api/tree')).files;
+        locateFileCache.clear();
+        const session = fileSessions.get(fromPath);
+        if (session) { fileSessions.delete(fromPath); fileSessions.set(res.to, session); }
+        const diags = fileDiagnostics.get(fromPath);
+        if (diags) { fileDiagnostics.delete(fromPath); fileDiagnostics.set(res.to, diags); }
+        const tabIdx = state.openTabs.indexOf(fromPath);
+        if (tabIdx >= 0) { state.openTabs[tabIdx] = res.to; saveStoredTabs(); }
+        if (state.rootFile === fromPath) {
+          state.rootFile = res.to;
+          try { localStorage.setItem(`yantai:rootFile:${state.projectRoot}`, res.to); } catch {}
+        }
+        if (state.activeFile === fromPath) {
+          state.activeFile = res.to;
+          renderFileStatus();
+        }
+        treeRenderedSignature = '';
+        renderTree(); renderOpenTabs(); renderRootPicker(); renderImagePicker();
+        scheduleReferences(120);
+        notify(`已重命名为 ${res.to}`, 'success');
+      } catch (error) {
+        notify(error.message, 'error');
+      }
+    }
+  });
+}
+
+async function deleteProjectFile(targetPath) {
+  if (!state.projectRoot || !targetPath) return;
+  if (state.compiling) { notify('编译正在进行，请稍候再删除文件', 'error'); return; }
+  const confirmed = window.confirm(`确定要从磁盘永久删除 "${targetPath}" 吗？此操作无法撤销。`);
+  if (!confirmed) return;
+  try {
+    const res = await send(`/api/file?path=${encodeURIComponent(targetPath)}`, 'DELETE', { path: targetPath });
+    state.files = res.files || (await request('/api/tree')).files;
+    fileSessions.delete(targetPath);
+    fileDiagnostics.delete(targetPath);
+    locateFileCache.clear();
+    const tabIdx = state.openTabs.indexOf(targetPath);
+    if (tabIdx >= 0) { state.openTabs.splice(tabIdx, 1); saveStoredTabs(); }
+    if (state.rootFile === targetPath) {
+      state.rootFile = state.files.find(f => f.path === 'main.tex')?.path || state.files.find(f => f.path.endsWith('.tex'))?.path || null;
+    }
+    if (state.activeFile === targetPath) {
+      state.activeFile = null;
+      state.mtimeMs = null;
+      state.dirty = false;
+      setDoc('');
+      const fallback = state.openTabs[0] || state.rootFile || state.files.find(f => f.type === 'text')?.path || null;
+      if (fallback) await openFile(fallback);
+    }
+    treeRenderedSignature = '';
+    renderTree(); renderOpenTabs(); renderRootPicker(); renderImagePicker(); renderFileStatus();
+    scheduleReferences(120);
+    notify(`已删除 ${targetPath}`, 'success');
+  } catch (error) {
+    notify(error.message, 'error');
+  }
+}
+
+async function revealProjectFile(targetPath) {
+  try {
+    await send('/api/file/reveal', 'POST', { path: targetPath });
+  } catch (error) {
+    try {
+      await navigator.clipboard.writeText(targetPath);
+      notify(`已复制相对路径：${targetPath}`);
+    } catch {
+      notify(error.message, 'error');
+    }
+  }
+}
+
+function openFileContextMenu(filePath, clientX, clientY) {
+  const menu = $('#fileContextMenu');
+  if (!menu) return;
+  const item = state.files.find(f => f.path === filePath);
+  if (!item) return;
+  menu.replaceChildren();
+  const actions = [];
+  if (item.type === 'text') {
+    if (item.path !== state.activeFile) {
+      actions.push({ label: '打开文件', run: () => openFile(item.path) });
+    }
+    if (item.path.endsWith('.tex') && state.activeFile?.endsWith('.tex') && item.path !== state.activeFile) {
+      actions.push({ label: `插入 \\input{${item.path.replace(/\.tex$/i, '')}}`, run: () => insertFileReference(item.path) });
+    }
+    if (item.path.endsWith('.tex') && item.path !== state.rootFile) {
+      actions.push({ label: '设为编译主文件', run: () => { setRootFile(item.path); notify(`已将 ${item.path} 设为主编译文件`, 'success'); } });
+    }
+  } else if (item.type === 'image') {
+    actions.push({ label: '插入图片框 (figure)', run: () => insertFileReference(item.path) });
+    actions.push({
+      label: '在右侧预览图片',
+      run: () => { showTab('insert'); $('#imageSelect').value = item.path; updateImageThumb(); }
+    });
+  }
+  actions.push({ label: '复制相对路径', run: async () => { try { await navigator.clipboard.writeText(item.path); notify(`已复制 ${item.path}`); } catch { notify(item.path); } } });
+  actions.push({ divider: true });
+  actions.push({ label: '重命名 / 移动…', run: () => renameProjectFile(item.path) });
+  actions.push({ label: '在 Finder 中显示', run: () => revealProjectFile(item.path) });
+  actions.push({ divider: true });
+  actions.push({ label: '删除文件…', danger: true, run: () => deleteProjectFile(item.path) });
+
+  for (const act of actions) {
+    if (act.divider) {
+      const hr = document.createElement('div');
+      hr.className = 'context-menu-divider';
+      menu.append(hr);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'context-menu-item' + (act.danger ? ' danger' : '');
+    btn.setAttribute('role', 'menuitem');
+    btn.textContent = act.label;
+    btn.addEventListener('click', () => {
+      closeFileContextMenu();
+      act.run();
+    });
+    menu.append(btn);
+  }
+  menu.hidden = false;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const mw = menu.offsetWidth || 190;
+  const mh = menu.offsetHeight || 220;
+  menu.style.left = `${Math.max(8, Math.min(clientX, vw - mw - 10))}px`;
+  menu.style.top = `${Math.max(8, Math.min(clientY, vh - mh - 10))}px`;
+}
+
 async function openProject(folder, choose = false) {
   try {
     if (!choose && (!folder || !folder.trim())) return;
@@ -1133,6 +3152,8 @@ async function openProject(folder, choose = false) {
       : await send('/api/project/open', 'POST', { path: folder.trim() }, { timeoutMs: 60_000 });
     if (!data?.projectRoot || !Array.isArray(data.files)) throw new Error('打开项目失败：服务端返回结果不完整');
     // 在途的 /api/file 响应必须作废，否则上一个项目的文件内容会落到新项目里
+    rememberWritingPosition();
+    projectVersion++;
     openFileToken++;
     locateFileCache.clear();
     saveInFlight.clear();
@@ -1142,14 +3163,30 @@ async function openProject(folder, choose = false) {
     fileDiagnostics.clear();
     state.collapsedFolders.clear();
     state.treeFilter = '';
+    state.outlineFilter = '';
+    state.refFilter = 'all';
+    state.uncitedCount = 0;
+    state.duplicateLabelCount = 0;
     if ($('#treeFilterInput')) $('#treeFilterInput').value = '';
+    if ($('#outlineFilterInput')) $('#outlineFilterInput').value = '';
     state.files = data.files;
+    state.openTabs = loadStoredTabs(state.projectRoot);
+    state.templatesExpanded = !state.files.some(file => file.path.endsWith('.tex'));
     state.activeFile = null;
     state.mtimeMs = null;
     state.dirty = false;
     state.wordCounts = {};
     state.projectOutline = [];
+    state.health = { hasBib: false, undefinedCites: [], undefinedRefs: [], missingImages: [], missingInputs: [], todos: [], issueCount: 0 };
+    state.macros = {};
+    state.sessionBaselineWords = null;
     state.fullCompileBackup = null;
+    state.editingTableRange = null;
+    updateTableEditBanner();
+    hideSelectionToolbar();
+    if ($('#liveMathBar')) $('#liveMathBar').hidden = true;
+    if ($('#sectionBreadcrumb')) $('#sectionBreadcrumb').hidden = true;
+    if ($('#statsPopover')) $('#statsPopover').hidden = true;
     // localStorage 里记的主文件属于上一个项目时必须忽略，否则新文件夹一打开就编译一个不存在的主文件
     const savedRoot = (() => { try { return localStorage.getItem(`yantai:rootFile:${state.projectRoot}`); } catch { return null; } })();
     state.rootFile = (savedRoot && state.files.some(file => file.path === savedRoot && file.path.endsWith('.tex')))
@@ -1162,9 +3199,22 @@ async function openProject(folder, choose = false) {
     setDoc('');
     renderAll();
     if (data.truncated) notify('项目文件过多，文件列表只显示前 800 个（可用 ⌘P / ⌘⇧F 精确查找）', 'info');
-    if (state.rootFile) await openFile(state.rootFile);
+    const mark = lastWritingPosition();
+    if (mark) {
+      await openFile(mark.file);
+      if (state.projectRoot !== data.projectRoot) return;
+      if (state.activeFile === mark.file) {
+        const line = editor.state.doc.line(Math.min(mark.line, editor.state.doc.lines));
+        const anchor = Math.min(line.from + mark.column, line.to);
+        editor.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'center' }) });
+      }
+    }
+    if (!state.activeFile && state.rootFile && state.rootFile !== mark?.file) await openFile(state.rootFile);
+    if (state.rootFile) void restoreExistingPdf(projectVersion, state.rootFile);
     scheduleReferences(80);
+    setTimeout(() => { ensurePdfJs().catch(() => {}); }, 800);
     notify(`已打开 ${state.projectRoot.split('/').filter(Boolean).pop()}`);
+    return data.projectRoot;
   } catch (error) { notify(error.message, 'error'); }
 }
 
@@ -1217,6 +3267,7 @@ async function openFile(file, line = null) {
     if (token !== openFileToken) return;
     state.activeFile = file;
     state.mtimeMs = data.mtimeMs;
+    addOpenTab(file);
     const cached = fileSessions.get(file);
     const reusable = cached
       && Math.abs((cached.mtimeMs || 0) - data.mtimeMs) <= 1
@@ -1229,7 +3280,7 @@ async function openFile(file, line = null) {
       updateOutline();
       refreshEditorDiagnostics();
       renderCursorPosition();
-      renderTree(); renderFileStatus();
+      renderTree(); renderOpenTabs(); renderFileStatus();
       if (!line) {
         const restoreTop = cached.scrollTop || 0;
         requestAnimationFrame(() => { editor.scrollDOM.scrollTop = restoreTop; });
@@ -1237,7 +3288,7 @@ async function openFile(file, line = null) {
     } else {
       fileSessions.delete(file);
       setDoc(data.content);
-      renderTree(); renderFileStatus();
+      renderTree(); renderOpenTabs(); renderFileStatus();
       if (!line) editor.dispatch({ selection: { anchor: 0 }, scrollIntoView: true });
     }
     if (line) jumpToLine(line);
@@ -1407,8 +3458,13 @@ function makeCompileToken() {
   return `c-${Date.now().toString(36)}-${rand()}${rand()}`.slice(0, 64);
 }
 
+let compileElapsedTimer = null;
+let compileStartedAt = 0;
+
 function setCompileBusy(busy, label) {
   state.compiling = busy;
+  clearInterval(compileElapsedTimer);
+  compileElapsedTimer = null;
   const compileButton = $('#compileButton');
   const cancelButton = $('#cancelCompileButton');
   compileButton.disabled = busy || !state.rootFile;
@@ -1416,7 +3472,22 @@ function setCompileBusy(busy, label) {
   cancelButton.hidden = !busy;
   cancelButton.disabled = false;
   cancelButton.innerHTML = cancelCompileButtonHtml;
-  if (!busy) state.compileToken = null;
+  if (busy) {
+    compileStartedAt = Date.now();
+    const baseLabel = (label || '编译中').replace(/…$/, '');
+    compileElapsedTimer = setInterval(() => {
+      if (!state.compiling) {
+        clearInterval(compileElapsedTimer);
+        compileElapsedTimer = null;
+        return;
+      }
+      const secs = ((Date.now() - compileStartedAt) / 1000).toFixed(1);
+      compileButton.innerHTML = `<span class="spinner"></span> ${baseLabel} ${secs}s`;
+    }, 200);
+  } else {
+    state.compileToken = null;
+    scheduleAutoSave();
+  }
 }
 
 // POST /api/compile/cancel {token}；未命中（已结束的编译）按契约也是 200，忽略即可
@@ -1445,8 +3516,9 @@ function applyCompileFreshness(result) {
 
 async function compile({ silentSuccess = false, silent = false } = {}) {
   if (!state.projectRoot || state.compiling || !state.rootFile) return;
+  const version = projectVersion;
   if (state.dirty && !(await saveFile({ silent: true }))) return;
-  if (!state.rootFile) return;
+  if (version !== projectVersion || !state.rootFile || state.compiling) return;
   // 保存期间用户可能换了主文件：之后都认这份快照，回来时主文件若已变就丢掉这次结果
   const rootAtStart = state.rootFile;
   const token = makeCompileToken();
@@ -1460,6 +3532,7 @@ async function compile({ silentSuccess = false, silent = false } = {}) {
   try {
     result = await send('/api/compile', 'POST', { rootFile: rootAtStart, token }, { signal: AbortSignal.timeout(COMPILE_TIMEOUT_MS + 10_000) });
   } catch (error) {
+    if (version !== projectVersion) return;
     if (error.status === 409) {
       // 服务端已有编译任务：自动编译静默跳过，手动点提示一句。
       // 409 走服务端统一 errorEnvelope（{ error: '…' }）：直接显示服务端给的原因，比写死文案准
@@ -1472,6 +3545,7 @@ async function compile({ silentSuccess = false, silent = false } = {}) {
   } finally {
     setCompileBusy(false);
   }
+  if (version !== projectVersion) return;
   if (result.cancelled) {
     // 取消：保留原有的 result / pdfUrl，只提示一句
     renderResult({ keepPdf: true });
@@ -1489,8 +3563,18 @@ async function compile({ silentSuccess = false, silent = false } = {}) {
   applyCompileFreshness(result);
   populateFileDiagnostics(result.diagnostics || []);
   renderResult({ keepPdf: unchanged });
-  if (!result.ok) showTab('logs');
-  else if (state.tab === 'logs') showTab('preview');
+  if (!result.ok) {
+    if (state.focusMode) toggleFocusMode(false);
+    showTab('logs');
+  } else {
+    if (state.tab === 'logs') showTab('preview');
+    if (state.autoSyncPdf && result.synctexAvailable && state.activeFile?.endsWith('.tex')) {
+      setTimeout(() => { if (version === projectVersion && !state.compiling) syncCursorToPdf({ quiet: true }); }, 160);
+    }
+    if (state.autoSnapshotOnCompile) {
+      send('/api/snapshots', 'POST', { trigger: 'compile', label: `编译通过 · ${rootAtStart}` }).catch(() => {});
+    }
+  }
   if (!silentSuccess || !result.ok) {
     const timeTag = result.durationMs ? ` (${(result.durationMs / 1000).toFixed(1)}s)` : '';
     notify(result.ok ? `编译完成${timeTag}` : '编译失败，请查看日志（按 ⌘⇧E 跳转错误行）', result.ok ? 'success' : 'error');
@@ -1499,6 +3583,7 @@ async function compile({ silentSuccess = false, silent = false } = {}) {
 
 async function compileSnippet({ source, editorFile, fromLine, toLine, bodyStart }) {
   if (!state.projectRoot || state.compiling) return;
+  const version = projectVersion;
   const rootAtStart = state.rootFile;
   const token = makeCompileToken();
   if (!state.result?.snippet && (state.pdfUrl || state.result)) {
@@ -1523,6 +3608,7 @@ async function compileSnippet({ source, editorFile, fromLine, toLine, bodyStart 
       token
     }, { signal: AbortSignal.timeout(SNIPPET_TIMEOUT_MS + 10_000) });
   } catch (error) {
+    if (version !== projectVersion) return;
     // 409 的响应体是服务端统一 errorEnvelope，直接念服务端的原因
     if (error.status === 409) notify(error.message || '已有编译任务正在进行，请稍候', 'error');
     else notify(error.message, 'error');
@@ -1531,6 +3617,7 @@ async function compileSnippet({ source, editorFile, fromLine, toLine, bodyStart 
   } finally {
     setCompileBusy(false);
   }
+  if (version !== projectVersion) return;
   if (result.cancelled) {
     renderResult({ keepPdf: true });
     notify('已取消选段编译', 'info');
@@ -1554,6 +3641,7 @@ async function compileSnippet({ source, editorFile, fromLine, toLine, bodyStart 
     state.pdfStale = false;
   }
   if (!result.ok) populateFileDiagnostics(result.diagnostics || []);
+  if (state.focusMode) toggleFocusMode(false);
   renderResult({ keepPdf: false });
   if (!result.ok) showTab('logs');
   else showTab('preview');
@@ -1659,6 +3747,7 @@ function updateOutline() {
   $('#outlineCount').textContent = effective.length ? String(effective.length) : '';
   // 大纲面板没露出时不重建几百个节点；切过去时 setSidebarMode 负责重建
   if (state.sidebarMode === 'outline') renderOutline(effective);
+  scheduleSectionBreadcrumb();
 }
 
 function renderOutline(precomputed) {
@@ -1668,24 +3757,39 @@ function renderOutline(precomputed) {
     btn.classList.toggle('active', btn.dataset.outlineScope === state.outlineMode);
   });
   container.replaceChildren();
+  const filterWrap = $('#outlineFilterWrap');
   if (!state.projectRoot) {
+    if (filterWrap) filterWrap.hidden = true;
     const empty = document.createElement('div'); empty.className = 'tree-empty'; empty.textContent = '请先打开项目查看章节大纲。'; container.append(empty); return;
   }
-  const items = precomputed || getEffectiveOutline();
-  if (!items.length) {
+  const allItems = precomputed || getEffectiveOutline();
+  if (filterWrap) filterWrap.hidden = allItems.length < 6 && !state.outlineFilter;
+  if (!allItems.length) {
     const empty = document.createElement('div');
     empty.className = 'tree-empty';
     empty.textContent = state.outlineMode === 'file' ? '当前文件还没有章节标题（可切换到“全篇大纲”查看各章结构）。' : '项目中还没有 \\chapter 或 \\section 标题。';
     container.append(empty);
     return;
   }
-  const multiFile = new Set(items.map(i => i.file)).size > 1;
-  const current = currentOutlineIndex(items);
+  const q = state.outlineFilter.trim().toLowerCase();
+  const current = currentOutlineIndex(allItems);
+  const entries = allItems
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !q || item.title.toLowerCase().includes(q) || (item.file || '').toLowerCase().includes(q));
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty';
+    empty.textContent = '没有匹配的章节标题。';
+    container.append(empty);
+    return;
+  }
+  const multiFile = new Set(allItems.map(i => i.file)).size > 1;
   lastOutlineCursorLine = state.activeFile ? editor.state.doc.lineAt(editor.state.selection.main.head).number : -1;
   const fragment = document.createDocumentFragment();
-  for (const [index, item] of items.entries()) {
+  for (const { index, item } of entries) {
     const button = document.createElement('button');
     button.className = `outline-item level-${item.level}` + (index === current ? ' current' : '');
+    button.dataset.outlineIndex = String(index);
     button.title = `${item.title} (${item.file}:${item.line})`;
     const title = document.createElement('span');
     title.className = 'outline-title';
@@ -1709,7 +3813,6 @@ function renderOutline(precomputed) {
     });
     fragment.append(button);
   }
-  // 整棵树先在片段里建好，再一次插入，避免几百个节点反复触发布局
   container.append(fragment);
 }
 
@@ -1722,12 +3825,11 @@ function highlightOutlineAtCursor() {
   const current = currentOutlineIndex(getEffectiveOutline());
   const container = $('#outlineTree');
   if (!container) return;
-  // 同步读游标位置，class 写入推到 rAF，写读不交错就不会强制 reflow
   if (outlineHighlightFrame) cancelAnimationFrame(outlineHighlightFrame);
   outlineHighlightFrame = requestAnimationFrame(() => {
     outlineHighlightFrame = 0;
-    container.querySelectorAll('.outline-item').forEach((button, index) => {
-      button.classList.toggle('current', index === current);
+    container.querySelectorAll('.outline-item').forEach(button => {
+      button.classList.toggle('current', Number(button.dataset.outlineIndex) === current);
     });
   });
 }
@@ -1736,8 +3838,7 @@ function highlightOutlineAtCursor() {
 // 结果按「文件 + doc 版本」缓存：doc 没变直接复用，光标移动只重算选区那一小段。
 let wordCountsEpoch = 0;
 const statsCache = {
-  key: '',
-  valid: false,
+  doc: null,
   cjk: 0,
   words: 0,
   total: 0,
@@ -1786,30 +3887,123 @@ function computeTextStats(content) {
 }
 
 function renderAll() {
+  $('#emptyOpen').textContent = state.projectRoot ? '切换论文文件夹' : '打开已有论文';
   $('#projectName').textContent = state.projectRoot ? state.projectRoot.split('/').filter(Boolean).pop() : '尚未打开项目';
   $('#projectPath').textContent = state.projectRoot || '打开本机文件夹后，文件会显示在这里。';
   $('#newFile').disabled = !state.projectRoot;
-  $('#compileButton').disabled = !state.rootFile;
+  $('#compileButton').disabled = state.compiling || !state.rootFile;
   renderRecentProjects();
-  renderTree(); renderOutline(); renderRootPicker(); renderImagePicker(); renderMathPalette(); renderFileStatus(); renderResult();
+  renderTree(); renderOpenTabs(); renderOutline(); renderRootPicker(); renderImagePicker(); renderMathPalette(); renderFileStatus(); renderResult();
+}
+
+function syncTemplatesSection() {
+  const section = $('#templatesSection');
+  const body = $('#templatesBody');
+  const btn = $('#toggleTemplatesBtn');
+  const arrow = $('#templatesFoldArrow');
+  if (!section || !body || !btn || !arrow) return;
+  const open = !state.projectRoot || state.templatesExpanded;
+  body.hidden = !open;
+  section.classList.toggle('collapsed', !open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  arrow.textContent = open ? '▾' : '▸';
+}
+
+let treeRenderedSignature = '';
+
+function updateTreeRowDecoration(row, filePath) {
+  const button = row.querySelector('.tree-file');
+  if (!button) return;
+  button.classList.toggle('active', state.activeFile === filePath);
+
+  let dot = button.querySelector('.tree-diag-dot');
+  const diags = fileDiagnostics.get(filePath) || [];
+  if (diags.length) {
+    const hasErr = diags.some(d => d.kind === 'error');
+    if (!dot) {
+      dot = document.createElement('span');
+      const existingBadge = button.querySelector('.root-badge');
+      if (existingBadge) button.insertBefore(dot, existingBadge);
+      else button.append(dot);
+    }
+    dot.className = 'tree-diag-dot ' + (hasErr ? 'error' : 'warning');
+    dot.title = `${diags.length} 条编译${hasErr ? '错误' : '提示'}`;
+  } else if (dot) {
+    dot.remove();
+  }
+
+  let badge = button.querySelector('.root-badge');
+  const isRoot = filePath === state.rootFile;
+  if (isRoot && !badge) {
+    badge = document.createElement('span');
+    badge.className = 'root-badge';
+    badge.textContent = '主';
+    button.append(badge);
+  } else if (!isRoot && badge) {
+    badge.remove();
+  }
+
+  let setRootBtn = row.querySelector('.set-root-btn');
+  if (filePath.endsWith('.tex') && !isRoot) {
+    if (!setRootBtn) {
+      setRootBtn = document.createElement('button');
+      setRootBtn.type = 'button';
+      setRootBtn.className = 'set-root-btn';
+      setRootBtn.dataset.setRoot = filePath;
+      setRootBtn.title = `将 ${filePath} 设为编译主文件`;
+      setRootBtn.textContent = '设为主';
+      row.append(setRootBtn);
+    }
+  } else if (setRootBtn) {
+    setRootBtn.remove();
+  }
+
+  let moreBtn = row.querySelector('.tree-more-btn');
+  if (!moreBtn) {
+    moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'tree-more-btn';
+    moreBtn.dataset.fileMenu = filePath;
+    moreBtn.title = `更多操作（插引用 / 重命名 / 删除）`;
+    moreBtn.setAttribute('aria-label', `${filePath} 更多操作`);
+    moreBtn.textContent = '⋯';
+    row.append(moreBtn);
+  }
 }
 
 function renderTree() {
+  syncTemplatesSection();
   const tree = $('#fileTree');
-  tree.replaceChildren();
   const filterWrap = $('#treeFilterWrap');
   if (filterWrap) filterWrap.hidden = !state.projectRoot || state.files.length < 6;
   if (!state.projectRoot) {
+    treeRenderedSignature = '';
+    tree.replaceChildren();
     const empty = document.createElement('div'); empty.className = 'tree-empty'; empty.textContent = '还没有打开项目'; tree.append(empty); return;
   }
   if (!state.files.length) {
+    treeRenderedSignature = '';
+    tree.replaceChildren();
     const empty = document.createElement('div'); empty.className = 'tree-empty'; empty.textContent = '文件夹里还没有 LaTeX 文件，可以从下方模板开始。'; tree.append(empty); return;
   }
   const filter = state.treeFilter.trim().toLowerCase();
   const visibleFiles = filter ? state.files.filter(f => f.path.toLowerCase().includes(filter)) : state.files;
   if (!visibleFiles.length) {
+    treeRenderedSignature = '';
+    tree.replaceChildren();
     const empty = document.createElement('div'); empty.className = 'tree-empty'; empty.textContent = '没有匹配该名称的文件。'; tree.append(empty); return;
   }
+
+  const nextSignature = `${state.projectRoot}|${filter}|${[...state.collapsedFolders].sort().join(',')}|${visibleFiles.map(f => `${f.path}:${f.type}`).join(',')}`;
+  if (treeRenderedSignature === nextSignature && tree.querySelector('.tree-file-row')) {
+    // 目录结构没变（只是切了文件、改了主文件或更新了报错点）：原地更新装饰节点，不再重建几百行 DOM
+    tree.querySelectorAll('.tree-file-row').forEach(row => {
+      if (row.dataset.path) updateTreeRowDecoration(row, row.dataset.path);
+    });
+    return;
+  }
+  treeRenderedSignature = nextSignature;
+  tree.replaceChildren();
 
   const folderCounts = new Map();
   for (const file of visibleFiles) {
@@ -1817,6 +4011,7 @@ function renderTree() {
     if (folder) folderCounts.set(folder, (folderCounts.get(folder) || 0) + 1);
   }
 
+  const fragment = document.createDocumentFragment();
   let previousFolder = '';
   for (const file of visibleFiles) {
     const pieces = file.path.split('/');
@@ -1834,16 +4029,17 @@ function renderTree() {
       countSpan.className = 'folder-count';
       countSpan.textContent = String(folderCounts.get(folder) || 0);
       folderBtn.append(labelSpan, countSpan);
-      tree.append(folderBtn);
+      fragment.append(folderBtn);
       previousFolder = folder;
     }
     if (isCollapsed) continue;
 
     const row = document.createElement('div');
     row.className = 'tree-file-row';
+    row.dataset.path = file.path;
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'tree-file' + (state.activeFile === file.path ? ' active' : '');
+    button.className = 'tree-file';
     button.dataset.path = file.path;
     button.title = file.type === 'image' ? `${file.path}（点击预览或插入图片）` : file.path;
     const icon = document.createElement('span');
@@ -1853,34 +4049,11 @@ function renderTree() {
     name.className = 'tree-filename';
     name.textContent = pieces.at(-1);
     button.append(icon, name);
-
-    const diags = fileDiagnostics.get(file.path) || [];
-    if (diags.length) {
-      const hasErr = diags.some(d => d.kind === 'error');
-      const dot = document.createElement('span');
-      dot.className = 'tree-diag-dot ' + (hasErr ? 'error' : 'warning');
-      dot.title = `${diags.length} 条编译${hasErr ? '错误' : '提示'}`;
-      button.append(dot);
-    }
-
-    if (file.path === state.rootFile) {
-      const badge = document.createElement('span');
-      badge.className = 'root-badge';
-      badge.textContent = '主';
-      button.append(badge);
-    }
     row.append(button);
-    if (file.path.endsWith('.tex') && file.path !== state.rootFile) {
-      const setRootBtn = document.createElement('button');
-      setRootBtn.type = 'button';
-      setRootBtn.className = 'set-root-btn';
-      setRootBtn.dataset.setRoot = file.path;
-      setRootBtn.title = `将 ${file.path} 设为编译主文件`;
-      setRootBtn.textContent = '设为主';
-      row.append(setRootBtn);
-    }
-    tree.append(row);
+    updateTreeRowDecoration(row, file.path);
+    fragment.append(row);
   }
+  tree.append(fragment);
 }
 
 function renderRootPicker() {
@@ -1938,22 +4111,21 @@ function renderWordCount() {
   const el = $('#wordCount');
   if (!el) return;
   if (!state.activeFile) {
-    statsCache.valid = false;
+    statsCache.doc = null;
     statsCache.projectTag = '';
     el.textContent = '';
     el.title = '';
     return;
   }
   const doc = editor.state.doc;
-  const key = `${state.activeFile}|${doc.version}`;
-  if (!statsCache.valid || statsCache.key !== key) {
+  if (statsCache.doc !== doc) {
     try {
       const stats = computeTextStats(doc.toString());
-      statsCache.key = key;
+      statsCache.doc = doc;
+      statsCache.selectionKey = '';
       statsCache.cjk = stats.cjk;
       statsCache.words = stats.words;
       statsCache.total = stats.total;
-      statsCache.valid = true;
       statsCache.projectTag = '';
       statsCache.projectTagKey = '';
     } catch (error) {
@@ -2002,20 +4174,40 @@ function renderWordCount() {
   el.title = `当前文件：中文 ${statsCache.cjk} 字 · 英文 ${statsCache.words} 词`;
 }
 
-function renderFileStatus() {
+function renderFileStatus({ updateWordCount = true } = {}) {
   const label = $('#fileTab');
   label.querySelector('span:last-child').textContent = state.activeFile || '未打开文件';
+  label.title = state.activeFile || '';
+  const iconEl = label.querySelector('.file-tab-icon');
+  if (iconEl) iconEl.textContent = state.activeFile?.endsWith('.bib') ? 'B' : 'T';
   label.classList.toggle('dirty', state.dirty);
-  $('#fileStatus').textContent = state.activeFile
-    ? `${state.dirty ? (state.autoSave ? '● 待自动保存 · ' : '● 未保存 · ') : '✓ 已保存 · '}${editor.state.doc.lines} 行 · ${state.activeFile}`
+  const statusEl = $('#fileStatus');
+  statusEl.textContent = state.activeFile
+    ? `${state.dirty ? (state.autoSave ? '● 待自动保存' : '● 未保存') : '✓ 已保存'} · ${editor.state.doc.lines} 行`
     : '等待打开文件';
+  statusEl.title = state.activeFile ? `当前文件：${state.activeFile}` : '';
   renderCursorPosition();
-  renderWordCount();
+  if (updateWordCount) renderWordCount();
   const isTex = Boolean(state.activeFile?.endsWith('.tex'));
   $('#saveButton').disabled = !state.dirty;
   $('#syncToPdfBtn').disabled = !isTex || !state.rootFile;
   $('#snippetCompileBtn').disabled = !isTex;
   $('#emptyEditor').hidden = Boolean(state.activeFile);
+  // 同步当前激活标签页的脏标记圆点（不重建整个标签栏）
+  const activeTabEl = $('#openTabsBar')?.querySelector('.open-tab.active .open-tab-btn');
+  if (activeTabEl) {
+    let dirtyDot = activeTabEl.querySelector('.open-tab-dirty');
+    if (state.dirty && !dirtyDot) {
+      dirtyDot = document.createElement('span');
+      dirtyDot.className = 'open-tab-dirty';
+      dirtyDot.textContent = '●';
+      const diagDot = activeTabEl.querySelector('.tree-diag-dot');
+      if (diagDot) activeTabEl.insertBefore(dirtyDot, diagDot);
+      else activeTabEl.append(dirtyDot);
+    } else if (!state.dirty && dirtyDot) {
+      dirtyDot.remove();
+    }
+  }
 }
 
 function showTab(tab) {
@@ -2028,6 +4220,164 @@ function showTab(tab) {
   if (tab === 'preview' && pdfDocument) {
     requestAnimationFrame(() => renderPdfView(pdfGeneration, { preserveScroll: true }));
   }
+}
+
+const commandPackageMap = new Map([
+  ['toprule', 'booktabs'], ['midrule', 'booktabs'], ['bottomrule', 'booktabs'], ['cmidrule', 'booktabs'],
+  ['mathbb', 'amssymb'], ['lesssim', 'amssymb'], ['gtrsim', 'amssymb'], ['triangleq', 'amssymb'], ['checkmark', 'amssymb'],
+  ['text', 'amsmath'], ['eqref', 'amsmath'], ['align', 'amsmath'], ['aligned', 'amsmath'], ['gather', 'amsmath'], ['cases', 'amsmath'], ['bmatrix', 'amsmath'], ['pmatrix', 'amsmath'], ['binom', 'amsmath'], ['dfrac', 'amsmath'],
+  ['includegraphics', 'graphicx'], ['resizebox', 'graphicx'], ['rotatebox', 'graphicx'],
+  ['url', 'hyperref'], ['href', 'hyperref'], ['autoref', 'hyperref'],
+  ['multirow', 'multirow'], ['textcolor', 'xcolor'], ['color', 'xcolor'], ['colorbox', 'xcolor'],
+  ['FloatBarrier', 'placeins'], ['SI', 'siunitx'], ['num', 'siunitx'], ['sout', 'ulem'], ['uline', 'ulem'],
+  ['subcaption', 'subcaption'], ['subfigure', 'subcaption'], ['lstlisting', 'listings'], ['tikzpicture', 'tikz'],
+  ['setstretch', 'setspace'], ['onehalfspacing', 'setspace'], ['citet', 'natbib'], ['citep', 'natbib'],
+  ['cref', 'cleveref'], ['Cref', 'cleveref'], ['bm', 'bm']
+]);
+
+function resolveDiagnosticQuickFix(item) {
+  const msg = item?.message || '';
+  if (/Undefined control sequence/i.test(msg)) {
+    const paren = msg.match(/\(([^)]+)\)\s*$/)?.[1] || '';
+    const cmds = [...paren.matchAll(/\\([A-Za-z@]+)/g)].map(m => m[1]);
+    for (let i = cmds.length - 1; i >= 0; i--) {
+      const pkg = commandPackageMap.get(cmds[i]);
+      if (pkg) return { kind: 'add-package', pkg, label: `⚡ 一键添加 \\usepackage{${pkg}}` };
+    }
+  }
+  const undefEnv = msg.match(/Environment\s+([A-Za-z*]+)\s+undefined/i);
+  if (undefEnv) {
+    const pkg = commandPackageMap.get(undefEnv[1].replace(/\*$/, ''));
+    if (pkg) return { kind: 'add-package', pkg, label: `⚡ 一键添加 \\usepackage{${pkg}}` };
+  }
+  const envMismatch = msg.match(/\\begin\{([^}]+)\}.*ended by \\end\{([^}]+)\}/i);
+  if (envMismatch && item.file && item.line) {
+    return {
+      kind: 'fix-end-env',
+      expected: envMismatch[1],
+      actual: envMismatch[2],
+      file: item.file,
+      line: item.line,
+      label: `⚡ 一键将 \\end{${envMismatch[2]}} 改为 \\end{${envMismatch[1]}}`
+    };
+  }
+  if (/Misplaced alignment tab character &/i.test(msg) && item.file && item.line) {
+    return { kind: 'escape-char', char: '&', file: item.file, line: item.line, label: '⚡ 一键转义该行 & → \\&' };
+  }
+  if (/Missing \$ inserted/i.test(msg) && item.file && item.line) {
+    return { kind: 'escape-underscore', file: item.file, line: item.line, label: '⚡ 一键转义该行正文下划线 _ → \\_' };
+  }
+  if (/Illegal parameter number/i.test(msg) && item.file && item.line) {
+    return { kind: 'escape-char', char: '#', file: item.file, line: item.line, label: '⚡ 一键转义该行 # → \\#' };
+  }
+  const missingCite = msg.match(/文献引用 \\cite\{([^}]+)\} 在 \.bib 中不存在/);
+  if (missingCite) {
+    return { kind: 'add-bib', key: missingCite[1], label: `＋ 在 .bib 中新建 ${missingCite[1]}` };
+  }
+  return null;
+}
+
+async function addPackageToPreamble(pkg) {
+  const targetFile = state.rootFile || state.activeFile;
+  if (!targetFile?.endsWith('.tex')) return false;
+  if (state.activeFile !== targetFile) await openFile(targetFile);
+  if (state.activeFile !== targetFile) return false;
+  const text = editor.state.doc.toString();
+  const escPkg = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\\\usepackage(?:\\[[^\\]]*\\])?\\{[^}]*\\b${escPkg}\\b[^}]*\\}`).test(text)) {
+    notify(`导言区已包含 \\usepackage{${pkg}}`, 'info');
+    return true;
+  }
+  const docClassMatch = text.match(/\\documentclass(?:\[[^\]]*\])?\{[^}]+\}\r?\n?/);
+  if (!docClassMatch) {
+    notify(`未在 ${targetFile} 中找到 \\documentclass，请手动添加 \\usepackage{${pkg}}`, 'info');
+    return false;
+  }
+  const insertPos = docClassMatch.index + docClassMatch[0].length;
+  editor.dispatch({
+    changes: { from: insertPos, to: insertPos, insert: `\\usepackage{${pkg}}\n` },
+    selection: { anchor: insertPos },
+    scrollIntoView: true
+  });
+  notify(`已在 ${targetFile} 导言区添加 \\usepackage{${pkg}}，按 ⌘↵ 重新编译`, 'success');
+  return true;
+}
+
+function escapeUnescapedOutsideMath(lineText, char) {
+  let inMath = false;
+  let out = '';
+  for (let i = 0; i < lineText.length; i++) {
+    const ch = lineText[i];
+    if (ch === '%' && (i === 0 || lineText[i - 1] !== '\\')) { out += lineText.slice(i); break; }
+    if (ch === '$' && (i === 0 || lineText[i - 1] !== '\\')) { inMath = !inMath; out += ch; continue; }
+    if (!inMath && ch === char && (i === 0 || lineText[i - 1] !== '\\')) {
+      out += '\\' + char;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+async function applyDiagnosticQuickFix(fix) {
+  if (!fix) return;
+  if (fix.kind === 'add-package') {
+    await addPackageToPreamble(fix.pkg);
+    return;
+  }
+  if (fix.kind === 'add-bib') {
+    openQuickBibImport(fix.key);
+    return;
+  }
+  if (fix.file && state.files.some(f => f.path === fix.file)) {
+    await openFile(fix.file, fix.line);
+  }
+  if (!state.activeFile || !fix.line) return;
+  const doc = editor.state.doc;
+  const safeLine = Math.max(1, Math.min(fix.line, doc.lines));
+  const row = doc.line(safeLine);
+  let nextText = row.text;
+  if (fix.kind === 'fix-end-env') {
+    nextText = row.text.replace(`\\end{${fix.actual}}`, `\\end{${fix.expected}}`);
+  } else if (fix.kind === 'escape-char') {
+    nextText = escapeUnescapedOutsideMath(row.text, fix.char);
+  } else if (fix.kind === 'escape-underscore') {
+    nextText = escapeUnescapedOutsideMath(row.text, '_');
+  }
+  if (nextText === row.text) {
+    notify('该行未检测到需要自动修改的字符，请手动检查附近语法', 'info');
+    return;
+  }
+  editor.dispatch({ changes: { from: row.from, to: row.to, insert: nextText }, selection: { anchor: row.from }, scrollIntoView: true });
+  editor.focus();
+  notify(`已自动修复第 ${safeLine} 行（可用 ⌘Z 撤销），按 ⌘↵ 重新编译`, 'success');
+}
+
+let lastFixableDiagnostics = [];
+
+async function applyAllDiagnosticQuickFixes() {
+  if (!lastFixableDiagnostics.length) return;
+  const pkgs = new Set();
+  const lineFixes = [];
+  for (const fix of lastFixableDiagnostics) {
+    if (fix.kind === 'add-package') pkgs.add(fix.pkg);
+    else if (fix.kind !== 'add-bib') lineFixes.push(fix);
+  }
+  let applied = 0;
+  for (const pkg of pkgs) {
+    if (await addPackageToPreamble(pkg)) applied++;
+  }
+  // Apply line fixes from bottom to top per file so line numbers never shift
+  lineFixes.sort((a, b) => (b.line || 0) - (a.line || 0));
+  const seenLine = new Set();
+  for (const fix of lineFixes) {
+    const key = `${fix.file}:${fix.line}:${fix.kind}`;
+    if (seenLine.has(key)) continue;
+    seenLine.add(key);
+    await applyDiagnosticQuickFix(fix);
+    applied++;
+  }
+  if (applied > 0) notify(`已批量修复 ${applied} 处问题（可用 ⌘Z 撤销），按 ⌘↵ 重新编译`, 'success');
 }
 
 function renderDiagnosticsList() {
@@ -2051,10 +4401,14 @@ function renderDiagnosticsList() {
   const diagnostics = $('#diagnostics');
   diagnostics.replaceChildren();
   const shown = state.logFilter === 'all' ? allItems : allItems.filter(i => (state.logFilter === 'error' ? i.kind === 'error' : i.kind !== 'error'));
+  const fixable = [];
+  const seenFixKey = new Set();
   for (const item of shown) {
+    const card = document.createElement('div');
+    card.className = 'diagnostic ' + item.kind;
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'diagnostic ' + item.kind;
+    button.className = 'diagnostic-main';
     const top = document.createElement('span');
     top.className = 'diagnostic-top';
     top.textContent = `${item.kind === 'error' ? '错误' : '提示'}${item.file ? ` · ${item.file}` : ''}${item.line ? `:${item.line}` : ''}`;
@@ -2071,7 +4425,29 @@ function renderDiagnosticsList() {
       if (item.file && state.files.some(file => file.path === item.file)) await openFile(item.file, item.line);
       else if (item.line && state.rootFile) await openFile(state.rootFile, item.line);
     });
-    diagnostics.append(button);
+    card.append(button);
+    const fix = resolveDiagnosticQuickFix(item);
+    if (fix) {
+      const dedupKey = fix.kind === 'add-package' ? `pkg:${fix.pkg}` : `${fix.kind}:${fix.file}:${fix.line}`;
+      if (fix.kind !== 'add-bib' && !seenFixKey.has(dedupKey)) {
+        seenFixKey.add(dedupKey);
+        fixable.push(fix);
+      }
+      const fixBtn = document.createElement('button');
+      fixBtn.type = 'button';
+      fixBtn.className = 'diag-fix-btn';
+      fixBtn.textContent = fix.label;
+      fixBtn.addEventListener('click', e => { e.stopPropagation(); applyDiagnosticQuickFix(fix); });
+      card.append(fixBtn);
+    }
+    diagnostics.append(card);
+  }
+  lastFixableDiagnostics = fixable;
+  const fixAllBar = $('#fixAllDiagsBar');
+  const fixAllBtn = $('#fixAllDiagsBtn');
+  if (fixAllBar && fixAllBtn) {
+    fixAllBar.hidden = fixable.length < 2;
+    if (fixable.length >= 2) fixAllBtn.textContent = `⚡ 一键修复全部 ${fixable.length} 处可自动修复项`;
   }
   if (result && !shown.length) {
     const empty = document.createElement('div');
@@ -2121,10 +4497,16 @@ function renderResult({ keepPdf = false } = {}) {
     const pdfToken = fingerprintTag
       ? `${isSnippet ? 'snippet' : 'full'}|${fingerprintTag}`
       : `${isSnippet ? 'snippet' : 'full'}|url:${state.pdfUrl}`;
+    const pdfSource = isSnippet ? 'snippet' : `full|${state.projectRoot || ''}|${state.rootFile || ''}`;
     const stale = !isSnippet && (state.pdfStale || (result && !result.ok && result.pdfAvailable));
+    const restoredTime = result?.restored && result?.mtimeMs
+      ? new Date(result.mtimeMs).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+      : '';
     $('#previewCaption').textContent = isSnippet
-      ? `选段 PDF${timeInfo}`
-      : (result?.ok && !stale ? `最新 PDF${timeInfo} · 双击页面反向定位源码` : '上一次成功生成的 PDF');
+      ? `选段${timeInfo}`
+      : result?.restored
+        ? `上次编译${restoredTime ? ` · ${restoredTime}` : ''}`
+        : (result?.ok && !stale ? `最新${timeInfo}` : '上一次成功生成的 PDF');
     $('#openPdf').href = state.pdfUrl;
     $('#downloadPdf').href = `${state.pdfUrl}&download=1`;
     $('#downloadPdf').setAttribute('download', baseName);
@@ -2133,11 +4515,12 @@ function renderResult({ keepPdf = false } = {}) {
     $('#previewControls').hidden = false;
     $('#pdfStage').dataset.stale = stale ? '1' : '0';
     // 编译失败但手里还是同一版 PDF（stale）时不必重拉：重新加载会让预览白屏一下
-    loadPdf(state.pdfUrl, { keep: (keepPdf || stale) && Boolean(pdfDocument), token: pdfToken });
+    loadPdf(state.pdfUrl, { keep: (keepPdf || stale) && Boolean(pdfDocument), token: pdfToken, source: pdfSource });
   } else {
     $('#previewCaption').textContent = '尚未编译';
     $('#previewActions').hidden = true;
     $('#previewControls').hidden = true;
+    togglePdfSearch(false);
     $('#pdfStage').dataset.stale = '0';
     unloadPdfDocument();
     $('#pdfStage').innerHTML = '<div class="preview-empty"><div class="preview-paper"><span></span><span></span><span></span><span></span></div><h2>预览你的论文</h2><p>选择主文件并点击“编译 PDF”（或选中片段按 ⌘L 极速预览）。</p></div>';
@@ -2146,19 +4529,25 @@ function renderResult({ keepPdf = false } = {}) {
 
 // 换文档 / 编译失败清空预览时彻底回收：取消观察器与在途渲染、卸画布、destroy 文档与 worker
 function unloadPdfDocument() {
+  pdfGeneration++;
   cleanupPdfObserver();
   const stage = $('#pdfStage');
   if (stage) {
     for (const wrap of stage.querySelectorAll('.pdf-page-wrap')) releasePdfCanvas(wrap, { placeholder: false });
   }
+  if (pdfDocument) void pdfDocument.loadingTask.destroy().catch(() => {});
   pdfDocument = null;
   pdfLoadedUrl = null;
   pdfLoadedToken = null;
+  pdfLoadedSource = null;
   pdfCanvasPages = new Set();
   pdfCanvasBytes = 0;
   pdfFirstPageTop = 0;
   pdfPageStride = 0;
   pdfPage = 1;
+  pdfTextCache.clear();
+  pdfSearchMatches = [];
+  pdfSearchIndex = -1;
 }
 
 // 在屏画布上限：A4 @ scale×2 单页 rgba 可达几十 MB，几百页连续滚动必须回收
@@ -2201,6 +4590,7 @@ function releasePdfCanvas(wrap, { placeholder = true } = {}) {
   if (!wrap) return;
   const page = Number(wrap.dataset.page);
   if (page) pdfCanvasPages.delete(page);
+  wrap.querySelectorAll('.pdf-search-highlight').forEach(el => el.remove());
   const canvas = wrap.querySelector('canvas.pdf-canvas');
   if (canvas) {
     pdfCanvasBytes = Math.max(0, pdfCanvasBytes - canvas.width * canvas.height * 4);
@@ -2234,7 +4624,7 @@ function enforcePdfCanvasBudget(stage, activePage) {
   }
 }
 
-async function loadPdf(url, { keep = false, token = null } = {}) {
+async function loadPdf(url, { keep = false, token = null, source = null } = {}) {
   if (!url) return;
   const generation = ++pdfGeneration;
   const stage = $('#pdfStage');
@@ -2243,16 +4633,19 @@ async function loadPdf(url, { keep = false, token = null } = {}) {
     await renderPdfView(generation, { preserveScroll: true });
     return;
   }
+  const sameDocumentRecompile = Boolean(pdfDocument && source && source === pdfLoadedSource);
+  const prevPageBeforeReload = pdfPage;
   const isFirstLoad = !pdfDocument;
   if (isFirstLoad) stage.innerHTML = '<div class="pdf-loading">正在渲染 PDF…</div>';
   let nextDoc = null;
   try {
+    const { getDocument } = await ensurePdfJs();
+    if (generation !== pdfGeneration) return;
     // 服务端 sendFile 已支持 Range/ETag：disableAutoFetch 让 100+ 页论文只按需取用到的分段，
     // 不再每次编译都整份下载
     nextDoc = await getDocument({ url, disableAutoFetch: true }).promise;
   } catch (error) {
     if (generation !== pdfGeneration) {
-      try { nextDoc?.destroy(); } catch {}
       return;
     }
     // 取不到新 PDF：清掉旧文档并明确提示，不能把上一版继续挂在预览里
@@ -2263,22 +4656,27 @@ async function loadPdf(url, { keep = false, token = null } = {}) {
   }
   if (generation !== pdfGeneration) {
     // 已经有更新的编译在路上了：这份刚取到的文档必须销毁，不能漏 worker 和位图内存
-    try { nextDoc.destroy(); } catch {}
+    void nextDoc.loadingTask.destroy().catch(() => {});
     return;
   }
   if (pdfDocument) {
-    try { pdfDocument.destroy(); } catch {}
+    void pdfDocument.loadingTask.destroy().catch(() => {});
   }
   pdfDocument = nextDoc;
   pdfLoadedUrl = url;
   pdfLoadedToken = token || `url:${url}`;
+  pdfLoadedSource = source || null;
   pdfCanvasPages = new Set();
   pdfCanvasBytes = 0;
-  // 页号属于上一个文档，不带进新文档（用 Math.min 夹一下反而会停在错误页）
-  pdfPage = 1;
+  pdfTextCache.clear();
+  // 同一主文件重编译时保留当前页码与阅读滚动位置；切换项目/主文件/选段时回到第 1 页
+  pdfPage = sameDocumentRecompile ? Math.max(1, Math.min(prevPageBeforeReload, nextDoc.numPages)) : 1;
   updatePdfToolbarControls();
   try {
-    await renderPdfView(generation, { preserveScroll: false });
+    await renderPdfView(generation, { preserveScroll: sameDocumentRecompile });
+    if (generation === pdfGeneration && !$('#pdfSearchBar').hidden && $('#pdfSearchInput').value.trim()) {
+      runPdfSearch({ jumpToFirst: false });
+    }
   } catch (error) {
     if (generation !== pdfGeneration) return;
     stage.innerHTML = '<div class="pdf-loading">预览渲染失败，请点右上角“打开”查看 PDF。</div>';
@@ -2296,7 +4694,8 @@ function updatePdfToolbarControls() {
   $('#nextPage').disabled = pdfPage >= pdfDocument.numPages;
   const zoomText = state.pdfFitMode === 'page' && pdfZoom === 1 ? '整页' : `${Math.round((Number(pdfZoom) || 1) * 100)}%`;
   $('#zoomReset').textContent = zoomText;
-  $('#togglePdfMode').textContent = state.pdfScrollMode === 'continuous' ? '滚动' : '单页';
+  $('#togglePdfMode').textContent = state.pdfScrollMode === 'continuous' ? '滚动' : state.pdfScrollMode === 'spread' ? '双页' : '单页';
+  $('#togglePdfMode').title = `当前：${state.pdfScrollMode === 'continuous' ? '连续滚动' : state.pdfScrollMode === 'spread' ? '双页对照' : '单页'}（点击循环切换）`;
 }
 
 async function renderCanvasIntoWrap(wrap, pageNumber, generation) {
@@ -2345,6 +4744,7 @@ async function renderCanvasIntoWrap(wrap, pageNumber, generation) {
     // 记住 1:1 的页尺寸，双向定位换算高亮框时按 viewport 比例而不是拍脑袋的 px
     wrap.dataset.bw = String(baseViewport.width);
     wrap.dataset.bh = String(baseViewport.height);
+    applyPdfSearchHighlightsToWrap(wrap, pageNumber);
     pdfCanvasPages.add(pageNumber);
     pdfCanvasBytes += canvas.width * canvas.height * 4;
     enforcePdfCanvasBudget($('#pdfStage'), pdfPage);
@@ -2393,16 +4793,228 @@ function showPdfSyncHighlight(wrap, boxBp) {
   setTimeout(() => marker.remove(), 2200);
 }
 
-async function syncCursorToPdf() {
+const PDF_SEARCH_PAGE_LIMIT = 120;
+const pdfTextCache = new Map();
+let pdfSearchMatches = [];
+let pdfSearchIndex = -1;
+let pdfSearchToken = 0;
+let pdfSearchTimer = null;
+
+function applyPdfSearchHighlightsToWrap(wrap, pageNumber) {
+  if (!wrap) return;
+  wrap.querySelectorAll('.pdf-search-highlight').forEach(el => el.remove());
+  if (!pdfSearchMatches.length || wrap.dataset.rendered !== '1') return;
+  const { ux, uy } = pdfUnitPerBp(wrap);
+  pdfSearchMatches.forEach((match, idx) => {
+    if (match.page !== pageNumber) return;
+    const mark = document.createElement('div');
+    mark.className = 'pdf-search-highlight' + (idx === pdfSearchIndex ? ' active' : '');
+    mark.style.left = `${Math.max(0, Math.floor((match.x - 1.5) * ux))}px`;
+    mark.style.top = `${Math.max(0, Math.floor((match.y - 1) * uy))}px`;
+    mark.style.width = `${Math.max(8, Math.ceil((match.width + 3) * ux))}px`;
+    mark.style.height = `${Math.max(12, Math.ceil((match.height + 2) * uy))}px`;
+    wrap.append(mark);
+  });
+}
+
+function refreshVisiblePdfSearchHighlights() {
+  const stage = $('#pdfStage');
+  if (!stage) return;
+  for (const wrap of stage.querySelectorAll('.pdf-page-wrap')) {
+    applyPdfSearchHighlightsToWrap(wrap, Number(wrap.dataset.page));
+  }
+}
+
+async function extractPageTextLines(pageNumber) {
+  const cached = pdfTextCache.get(pageNumber);
+  if (cached) return cached;
+  const page = await pdfDocument.getPage(pageNumber);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const tc = await page.getTextContent();
+  const lines = [];
+  let current = null;
+  const isCjk = ch => /[\u3400-\u9fff\uf900-\ufaff]/.test(ch || '');
+
+  for (const item of tc.items) {
+    const str = item.str || '';
+    if (!str) continue;
+    const x = Number(item.transform?.[4]) || 0;
+    const ty = Number(item.transform?.[5]) || 0;
+    const h = Math.max(8, Number(item.height) || Math.abs(Number(item.transform?.[3])) || 12);
+    const totalW = Math.max(3, Number(item.width) || str.length * h * 0.55);
+    const topBp = Math.max(0, baseViewport.height - ty - h * 0.86);
+    if (!current || Math.abs(ty - current.ty) > Math.max(4, h * 0.45)) {
+      current = { ty, right: x, text: '', chars: [] };
+      lines.push(current);
+    } else if (x - current.right > h * 0.32 && current.text && !current.text.endsWith(' ')) {
+      const prevChar = current.text[current.text.length - 1];
+      if (!isCjk(prevChar) && !isCjk(str[0])) {
+        current.text += ' ';
+        current.chars.push({ x: current.right, y: topBp, w: Math.max(2, x - current.right), h: h * 1.12 });
+      }
+    }
+    const charW = totalW / Math.max(1, str.length);
+    for (let i = 0; i < str.length; i++) {
+      current.text += str[i];
+      current.chars.push({ x: x + i * charW, y: topBp, w: charW, h: h * 1.12 });
+    }
+    current.right = Math.max(current.right, x + totalW);
+  }
+  try { page.cleanup(); } catch {}
+  pdfTextCache.set(pageNumber, lines);
+  return lines;
+}
+
+async function focusActivePdfSearchMatch() {
+  const meta = $('#pdfSearchMeta');
+  if (!pdfSearchMatches.length || pdfSearchIndex < 0) {
+    refreshVisiblePdfSearchHighlights();
+    return;
+  }
+  const match = pdfSearchMatches[pdfSearchIndex];
+  if (meta) meta.textContent = `${pdfSearchIndex + 1} / ${pdfSearchMatches.length}`;
+  if (!pdfDocument) return;
+  if (state.pdfScrollMode === 'single' && pdfPage !== match.page) {
+    pdfPage = match.page;
+    updatePdfToolbarControls();
+    await renderPdfView(pdfGeneration, { preserveScroll: false });
+  } else {
+    pdfPage = match.page;
+    updatePdfToolbarControls();
+    const stage = $('#pdfStage');
+    const wrap = stage?.querySelector(`.pdf-page-wrap[data-page="${match.page}"]`);
+    if (wrap) {
+      await renderCanvasIntoWrap(wrap, match.page, pdfGeneration);
+      const { uy } = pdfUnitPerBp(wrap);
+      pdfProgrammaticScrollUntil = Date.now() + 700;
+      stage.scrollTo({ top: Math.max(0, wrap.offsetTop + match.y * uy - stage.clientHeight * 0.36), behavior: 'smooth' });
+    }
+  }
+  refreshVisiblePdfSearchHighlights();
+}
+
+async function runPdfSearch({ jumpToFirst = true } = {}) {
+  const input = $('#pdfSearchInput');
+  const meta = $('#pdfSearchMeta');
+  const raw = (input?.value || '').trim();
+  const token = ++pdfSearchToken;
+  if (!raw || !pdfDocument) {
+    pdfSearchMatches = [];
+    pdfSearchIndex = -1;
+    if (meta) meta.textContent = '';
+    refreshVisiblePdfSearchHighlights();
+    return;
+  }
+  const needle = Array.from(raw).map(ch => ch.toLowerCase()[0] || ch).join('');
+  if (!needle) return;
+  if (meta) meta.textContent = '查找中…';
+  const matches = [];
+  const maxPages = Math.min(pdfDocument.numPages, PDF_SEARCH_PAGE_LIMIT);
+  for (let p = 1; p <= maxPages; p++) {
+    try {
+      const lines = await extractPageTextLines(p);
+      if (token !== pdfSearchToken) return;
+      for (const line of lines) {
+        const hay = Array.from(line.text).map(ch => ch.toLowerCase()[0] || ch).join('');
+        let from = 0;
+        while (from <= hay.length - needle.length) {
+          const hit = hay.indexOf(needle, from);
+          if (hit < 0) break;
+          const slice = line.chars.slice(hit, hit + needle.length);
+          if (slice.length) {
+            const minX = Math.min(...slice.map(c => c.x));
+            const maxX = Math.max(...slice.map(c => c.x + c.w));
+            const minY = Math.min(...slice.map(c => c.y));
+            const maxY = Math.max(...slice.map(c => c.y + c.h));
+            matches.push({
+              page: p,
+              x: minX,
+              y: minY,
+              width: Math.max(6, maxX - minX),
+              height: Math.max(10, maxY - minY)
+            });
+          }
+          from = hit + Math.max(1, needle.length);
+          if (matches.length >= 400) break;
+        }
+        if (matches.length >= 400) break;
+      }
+    } catch (error) {
+      console.warn(`[砚台] PDF 第 ${p} 页查找提取失败`, error);
+    }
+    if (matches.length >= 400) break;
+  }
+  if (token !== pdfSearchToken) return;
+  pdfSearchMatches = matches;
+  if (!matches.length) {
+    pdfSearchIndex = -1;
+    if (meta) meta.textContent = pdfDocument.numPages > maxPages ? `前 ${maxPages} 页无结果` : '无匹配';
+    refreshVisiblePdfSearchHighlights();
+    return;
+  }
+  if (jumpToFirst || pdfSearchIndex < 0 || pdfSearchIndex >= matches.length) {
+    const nearIdx = matches.findIndex(m => m.page >= pdfPage);
+    pdfSearchIndex = nearIdx >= 0 ? nearIdx : 0;
+    await focusActivePdfSearchMatch();
+  } else {
+    if (meta) meta.textContent = `${pdfSearchIndex + 1} / ${matches.length}`;
+    refreshVisiblePdfSearchHighlights();
+  }
+}
+
+function stepPdfSearch(delta) {
+  if (!pdfSearchMatches.length) {
+    if ($('#pdfSearchInput')?.value.trim()) runPdfSearch({ jumpToFirst: true });
+    return;
+  }
+  pdfSearchIndex = (pdfSearchIndex + delta + pdfSearchMatches.length) % pdfSearchMatches.length;
+  focusActivePdfSearchMatch();
+}
+
+function togglePdfSearch(force) {
+  const bar = $('#pdfSearchBar');
+  const btn = $('#pdfSearchToggle');
+  if (!bar) return;
+  const open = force == null ? bar.hidden : Boolean(force);
+  if (open && !pdfDocument) {
+    notify('请先编译生成 PDF 后再查找', 'info');
+    return;
+  }
+  bar.hidden = !open;
+  if (btn) {
+    btn.classList.toggle('active', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  if (open) {
+    const input = $('#pdfSearchInput');
+    input.focus();
+    input.select();
+    if (input.value.trim()) runPdfSearch({ jumpToFirst: true });
+  } else {
+    pdfSearchToken++;
+    clearTimeout(pdfSearchTimer);
+    pdfSearchMatches = [];
+    pdfSearchIndex = -1;
+    if ($('#pdfSearchMeta')) $('#pdfSearchMeta').textContent = '';
+    refreshVisiblePdfSearchHighlights();
+  }
+}
+
+async function syncCursorToPdf({ quiet = false } = {}) {
   if (!state.activeFile?.endsWith('.tex')) {
-    notify('请先打开 .tex 文件再定位 PDF', 'info');
+    if (!quiet) notify('请先打开 .tex 文件再定位 PDF', 'info');
     return;
   }
   if (!state.rootFile) {
-    notify('请先选择主文件并编译 PDF', 'error');
+    if (!quiet) notify('请先选择主文件并编译 PDF', 'error');
     return;
   }
-  showTab('preview');
+  if (!quiet) {
+    if (state.focusMode) toggleFocusMode(false);
+    showTab('preview');
+  } else if (state.focusMode || state.tab !== 'preview') {
+    return;
+  }
   if (state.result?.snippet && state.fullCompileBackup?.pdfUrl) {
     state.result = state.fullCompileBackup.result;
     state.pdfUrl = state.fullCompileBackup.pdfUrl;
@@ -2411,10 +5023,11 @@ async function syncCursorToPdf() {
     // renderResult 里按「来源 + 指纹」决定是否重载，选段 → 全文一定会换文档
     renderResult({ keepPdf: true });
   } else if (!state.pdfUrl || state.result?.snippet) {
+    if (quiet) return;
     await compile({ silentSuccess: true });
   }
   if (!pdfDocument) {
-    notify('PDF 还没准备好，先编译一次再定位', 'info');
+    if (!quiet) notify('PDF 还没准备好，先编译一次再定位', 'info');
     return;
   }
 
@@ -2438,16 +5051,18 @@ async function syncCursorToPdf() {
         if (state.pdfScrollMode === 'continuous') {
           const { uy } = pdfUnitPerBp(wrap);
           const targetTop = wrap.offsetTop + sync.y * uy - stage.clientHeight * 0.35;
+          pdfProgrammaticScrollUntil = Date.now() + 700;
           stage.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
         }
         showPdfSyncHighlight(wrap, sync);
-        notify(`已定位到 PDF 第 ${sync.page} 页`);
+        if (!quiet) notify(`已定位到 PDF 第 ${sync.page} 页`);
         return;
       }
     }
   } catch (error) {
     console.warn('[砚台] SyncTeX 正向定位失败，改用文本近似', error);
   }
+  if (quiet) return;
 
   // Fallback: approximate text search across PDF pages if SyncTeX has no entry (e.g. blank/preamble line)
   const doc = editor.state.doc;
@@ -2648,21 +5263,24 @@ async function renderPdfView(generation = ++pdfGeneration, { preserveScroll = tr
   const stageWidth = Math.max(240, stage.clientWidth - 40);
   const stageHeight = Math.max(240, stage.clientHeight - 44);
 
+  const isSpread = state.pdfScrollMode === 'spread';
+  stage.classList.toggle('spread-mode', isSpread);
+  const availWidth = isSpread ? Math.max(200, (stage.clientWidth - 58) / 2) : stageWidth;
   const firstPage = await pdfDocument.getPage(1);
   if (generation !== pdfGeneration) return;
   const baseViewport = firstPage.getViewport({ scale: 1 });
   const fitScale = state.pdfFitMode === 'page'
-    ? Math.min(stageWidth / baseViewport.width, stageHeight / baseViewport.height)
-    : stageWidth / baseViewport.width;
+    ? Math.min(availWidth / baseViewport.width, stageHeight / baseViewport.height)
+    : availWidth / baseViewport.width;
   const scale = fitScale * pdfZoom;
   const pageWidth = Math.floor(baseViewport.width * scale);
   const pageHeight = Math.floor(baseViewport.height * scale);
 
   updatePdfToolbarControls();
 
-  const pagesToCreate = state.pdfScrollMode === 'continuous'
-    ? Array.from({ length: pdfDocument.numPages }, (_, idx) => idx + 1)
-    : [pdfPage];
+  const pagesToCreate = state.pdfScrollMode === 'single'
+    ? [pdfPage]
+    : Array.from({ length: pdfDocument.numPages }, (_, idx) => idx + 1);
 
   const fragment = document.createDocumentFragment();
   const wraps = [];
@@ -2720,7 +5338,7 @@ async function renderPdfView(generation = ++pdfGeneration, { preserveScroll = tr
     pdfPageStride = 0;
   }
 
-  if (preserveScroll && state.pdfScrollMode === 'continuous' && prevScrollHeight > 0) {
+  if (preserveScroll && state.pdfScrollMode !== 'single' && prevScrollHeight > 0) {
     if (Math.abs(stage.scrollHeight - prevScrollHeight) <= 6) {
       stage.scrollTop = prevScrollTop;
     } else {
@@ -2729,7 +5347,7 @@ async function renderPdfView(generation = ++pdfGeneration, { preserveScroll = tr
     }
   }
 
-  if (state.pdfScrollMode === 'continuous' && 'IntersectionObserver' in window) {
+  if (state.pdfScrollMode !== 'single' && 'IntersectionObserver' in window) {
     pdfPageObserver = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const wrap = entry.target;
@@ -2758,7 +5376,7 @@ function goToPdfPage(targetPage) {
   if (!pdfDocument) return;
   pdfPage = Math.max(1, Math.min(pdfDocument.numPages, Number(targetPage) || 1));
   updatePdfToolbarControls();
-  if (state.pdfScrollMode === 'continuous') {
+  if (state.pdfScrollMode !== 'single') {
     const stage = $('#pdfStage');
     const pageEl = stage.querySelector(`.pdf-page-wrap[data-page="${pdfPage}"]`);
     if (pageEl) {
@@ -2787,6 +5405,12 @@ function selectionText() { const range = editor.state.selection.main; return edi
 
 function quickSnippet(name) {
   const selected = selectionText();
+  const citeCmd = state.citeCommand || 'cite';
+  if (name === 'tableQuick') {
+    ensureBooktabsPackage();
+    insertSnippet(`\n\\begin{table}[htbp]\n  \\centering\n  \\caption{▯}\n  \\label{tab:sample}\n  \\begin{tabular}{lcc}\n    \\toprule\n    方法 & 指标 A & 指标 B \\\\\n    \\midrule\n    基线模型 & 85.2 & 84.1 \\\\\n    本文方法 & \\textbf{91.4} & \\textbf{90.8} \\\\\n    \\bottomrule\n  \\end{tabular}\n\\end{table}\n`);
+    return;
+  }
   const snippets = {
     section: `\n\\section{${selected || '▯'}}\n`,
     subsection: `\n\\subsection{${selected || '▯'}}\n`,
@@ -2797,7 +5421,9 @@ function quickSnippet(name) {
     itemize: `\n\\begin{itemize}\n  \\item ${selected || '▯'}\n\\end{itemize}\n`,
     enumerate: `\n\\begin{enumerate}\n  \\item ${selected || '▯'}\n\\end{enumerate}\n`,
     figure: `\n\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{▯}\n  \\caption{图片标题}\n  \\label{fig:sample}\n\\end{figure}\n`,
-    cite: '\\cite{▯}'
+    cite: `\\${citeCmd}{▯}`,
+    ref: '\\ref{▯}',
+    footnote: `\\footnote{${selected || '▯'}}`
   };
   const template = snippets[name];
   if (template == null) return;
@@ -2815,6 +5441,9 @@ function quickSnippet(name) {
     return;
   }
   insertSnippet(template);
+  if (name === 'cite' || name === 'ref' || name === 'figure') {
+    requestAnimationFrame(() => startCompletion(editor));
+  }
 }
 
 function renderMathPalette() {
@@ -2924,6 +5553,392 @@ function insertMathContentDirect() {
   insertSnippet(content);
 }
 
+async function previewMathEquation() {
+  if (!state.projectRoot) { askProject(); return; }
+  const content = $('#equationInput').value.trim() || selectionText().trim();
+  if (!content) { notify('请先在公式框中输入公式内容再预览', 'info'); return; }
+  const mode = $('#equationMode').value;
+  let body;
+  if (mode === 'inline') body = `$${content}$`;
+  else if (mode === 'display') body = `\\[\n  ${content}\n\\]`;
+  else if (mode === 'align') body = `\\begin{align}\n  ${content}\n\\end{align}`;
+  else body = `\\begin{equation}\n  ${content}\n\\end{equation}`;
+  const docText = state.activeFile?.endsWith('.tex') ? editor.state.doc.toString() : '';
+  const preamble = (await buildSnippetPreamble(docText)).trimEnd();
+  const source = `${preamble}\n\\pagestyle{empty}\n\\begin{document}\n${body}\n\\end{document}\n`;
+  const bodyStart = preamble.split('\n').length + 4;
+  const curLine = state.activeFile?.endsWith('.tex') ? editor.state.doc.lineAt(editor.state.selection.main.head).number : 1;
+  showTab('preview');
+  compileSnippet({ source, editorFile: state.activeFile || state.rootFile || 'main.tex', fromLine: curLine, toLine: curLine, bodyStart });
+}
+
+function escapeLatexTableCell(value) {
+  const raw = String(value ?? '');
+  if (!state.tableAutoEscape || !raw) return raw;
+  let inMath = false;
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '$' && (i === 0 || raw[i - 1] !== '\\')) { inMath = !inMath; out += ch; continue; }
+    if (!inMath && (ch === '%' || ch === '_' || ch === '&' || ch === '#') && (i === 0 || raw[i - 1] !== '\\')) {
+      out += '\\' + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function buildLatexTableCode({ rows, cols, data, style = 'booktabs', alignChar = 'c', caption = '', label = '' }) {
+  const cell = (r, c, fallback = ' ') => {
+    const val = (data[r]?.[c] ?? '').trim();
+    return val ? escapeLatexTableCell(val) : fallback;
+  };
+  if (style === 'booktabs') {
+    const headerRow = Array.from({ length: cols }, (_, c) => cell(0, c, `指标 ${c + 1}`)).join(' & ') + ' \\\\';
+    const dataRows = Array.from({ length: Math.max(1, rows - 1) }, (_, idx) => {
+      const r = idx + 1;
+      return '    ' + Array.from({ length: cols }, (_, c) => cell(r, c, ' ')).join(' & ') + ' \\\\';
+    }).join('\n');
+    return `\n\\begin{table}[htbp]\n  \\centering\n${caption ? `  \\caption{${caption}}\n` : ''}${label ? `  \\label{${label}}\n` : ''}  \\begin{tabular}{${alignChar.repeat(cols)}}\n    \\toprule\n    ${headerRow}\n    \\midrule\n${dataRows}\n    \\bottomrule\n  \\end{tabular}\n\\end{table}\n`;
+  }
+  const body = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => cell(r, c, ' ')).join(' & ') + ' \\\\ \\hline').join('\n');
+  return `\n\\begin{table}[htbp]\n  \\centering\n${caption ? `  \\caption{${caption}}\n` : ''}${label ? `  \\label{${label}}\n` : ''}  \\begin{tabular}{|${`${alignChar}|`.repeat(cols)}}\n    \\hline\n${body.split('\n').map(line => '    ' + line).join('\n')}\n  \\end{tabular}\n\\end{table}\n`;
+}
+
+let formulaPreviewTimer = null;
+function updateFormulaLivePreview() {
+  const wrap = $('#formulaLivePreviewWrap');
+  const box = $('#formulaLivePreview');
+  const input = $('#equationInput');
+  if (!wrap || !box || !input) return;
+  const raw = input.value.trim();
+  if (!raw) {
+    wrap.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  wrap.hidden = false;
+  const mode = $('#equationMode')?.value || 'equation';
+  void renderKatexInto(box, raw, { displayMode: mode !== 'inline', envName: mode === 'align' ? 'align' : '' });
+}
+
+function scheduleFormulaLivePreview() {
+  clearTimeout(formulaPreviewTimer);
+  formulaPreviewTimer = setTimeout(updateFormulaLivePreview, 80);
+}
+
+let pendingPastedTable = null;
+let pasteTableOfferTimer = null;
+
+function looksLikeMarkdownPaste(text) {
+  if (!text || text.length < 6 || text.length > 30_000) return false;
+  // Already LaTeX? Do not nag user.
+  if (/\\(?:section|subsection|begin|textbf|textit|cite|ref)\{/.test(text)) return false;
+  const hasHeading = /(?:^|\n)#{1,4}\s+\S/.test(text);
+  const hasBold = /\*\*[^*\n]{2,}\*\*/.test(text);
+  const hasBullets = /(?:^|\n)\s*[-*]\s+\S[^\n]*(?:\n\s*[-*]\s+\S)/.test(text);
+  const hasLink = /\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)/.test(text);
+  const hasCode = /`[^`\n]{2,}`/.test(text);
+  return hasHeading || hasBullets || hasLink || (hasBold && (text.includes('\n') || hasCode));
+}
+
+function markdownToLatex(md) {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inList = null; // 'itemize' | 'enumerate'
+  const closeList = () => {
+    if (inList) { out.push(`\\end{${inList}}`); inList = null; }
+  };
+  const inlineConvert = s => s
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '\\href{$2}{$1}')
+    .replace(/\*\*([^*\n]+)\*\*/g, '\\textbf{$1}')
+    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '\\textit{$1}')
+    .replace(/`([^`\n]+)`/g, '\\texttt{$1}');
+
+  for (const raw of lines) {
+    const h = raw.match(/^(#{1,4})\s+(.+)$/);
+    if (h) {
+      closeList();
+      const cmd = h[1].length === 1 ? 'section' : h[1].length === 2 ? 'subsection' : h[1].length === 3 ? 'subsubsection' : 'paragraph';
+      out.push(`\\${cmd}{${inlineConvert(h[2].trim())}}`);
+      continue;
+    }
+    const ul = raw.match(/^\s*[-*]\s+(.+)$/);
+    if (ul) {
+      if (inList !== 'itemize') { closeList(); out.push('\\begin{itemize}'); inList = 'itemize'; }
+      out.push(`  \\item ${inlineConvert(ul[1].trim())}`);
+      continue;
+    }
+    const ol = raw.match(/^\s*\d+\.\s+(.+)$/);
+    if (ol) {
+      if (inList !== 'enumerate') { closeList(); out.push('\\begin{enumerate}'); inList = 'enumerate'; }
+      out.push(`  \\item ${inlineConvert(ol[1].trim())}`);
+      continue;
+    }
+    if (!raw.trim()) { closeList(); out.push(''); continue; }
+    closeList();
+    out.push(inlineConvert(raw));
+  }
+  closeList();
+  return out.join('\n');
+}
+
+function hidePastedTableOffer() {
+  clearTimeout(pasteTableOfferTimer);
+  pendingPastedTable = null;
+  const bar = $('#pasteTableBar');
+  if (bar) bar.hidden = true;
+}
+
+function showPastedTableOffer(parsed, from, to) {
+  pendingPastedTable = { kind: 'table', parsed, from, to, file: state.activeFile };
+  const bar = $('#pasteTableBar');
+  const summary = $('#pasteTableSummary');
+  if (!bar || !summary) return;
+  summary.textContent = `📋 检测到粘贴的 ${parsed.rowCount} 行 × ${parsed.colCount} 列数据，是否一键转为学术三线表？`;
+  $('#convertPastedTableBtn').textContent = '一键转为三线表';
+  $('#openPastedTableDesignerBtn').hidden = false;
+  bar.hidden = false;
+  clearTimeout(pasteTableOfferTimer);
+  pasteTableOfferTimer = setTimeout(hidePastedTableOffer, 15_000);
+}
+
+function showSmartPasteOffer({ kind, raw, from, to }) {
+  pendingPastedTable = { kind, raw, from, to, file: state.activeFile };
+  const bar = $('#pasteTableBar');
+  const summary = $('#pasteTableSummary');
+  if (!bar || !summary) return;
+  if (kind === 'bibtex') {
+    const keys = extractBibKeys(raw);
+    summary.textContent = `📚 检测到粘贴的 BibTeX 文献${keys.length ? `（${keys.slice(0, 2).join(', ')}）` : ''}，是否自动移入 .bib 并替换为引用？`;
+    $('#convertPastedTableBtn').textContent = `存入 .bib 并插入 \\${state.citeCommand || 'cite'}`;
+  } else if (kind === 'identifier') {
+    summary.textContent = `🌐 检测到 DOI / arXiv 链接，是否自动抓取 BibTeX 存入文献库并插入引用？`;
+    $('#convertPastedTableBtn').textContent = '🌐 抓取文献并插入引用';
+  } else if (kind === 'markdown') {
+    summary.textContent = '✨ 检测到粘贴的 Markdown 格式（标题/加粗/列表/链接），是否一键转为 LaTeX？';
+    $('#convertPastedTableBtn').textContent = '一键转为 LaTeX';
+  }
+  $('#openPastedTableDesignerBtn').hidden = true;
+  bar.hidden = false;
+  clearTimeout(pasteTableOfferTimer);
+  pasteTableOfferTimer = setTimeout(hidePastedTableOffer, 16_000);
+}
+
+async function convertPendingPastedTable() {
+  const offer = pendingPastedTable;
+  hidePastedTableOffer();
+  if (!offer || offer.file !== state.activeFile) return;
+  const doc = editor.state.doc;
+  if (offer.to > doc.length || offer.from < 0) return;
+
+  if (offer.kind === 'markdown') {
+    const converted = markdownToLatex(offer.raw);
+    editor.dispatch({ changes: { from: offer.from, to: offer.to, insert: converted }, selection: { anchor: offer.from + converted.length }, scrollIntoView: true });
+    editor.focus();
+    notify('已将粘贴的 Markdown 转为 LaTeX（可按 ⌘Z 撤销）', 'success');
+    return;
+  }
+
+  if (offer.kind === 'bibtex' || offer.kind === 'identifier') {
+    try {
+      let rawBib = offer.raw;
+      if (offer.kind === 'identifier') {
+        notify('正在从 DOI / arXiv 拉取文献信息…', 'info');
+        const fetched = await send('/api/bib/fetch', 'POST', { query: offer.raw }, { timeoutMs: 12_000 });
+        rawBib = fetched.bibtex;
+      }
+      const blocks = splitBibEntriesRaw(rawBib);
+      if (!blocks.length) { notify('未能识别有效的 BibTeX 条目', 'error'); return; }
+      const existingKeys = new Set(state.references.map(r => r.key));
+      const fresh = blocks.filter(b => !existingKeys.has(b.key));
+      const bibPath = fresh.length ? await appendEntriesToBibFile(fresh) : 'references.bib';
+      const cmd = state.citeCommand || 'cite';
+      const citeText = `\\${cmd}{${blocks.map(b => b.key).join(',')}}`;
+      if (state.activeFile === offer.file && offer.to <= editor.state.doc.length) {
+        editor.dispatch({ changes: { from: offer.from, to: offer.to, insert: citeText }, selection: { anchor: offer.from + citeText.length }, scrollIntoView: true });
+      }
+      await loadReferences({ silent: true });
+      editor.focus();
+      notify(`已存入 ${bibPath} 并替换为 ${citeText}`, 'success');
+    } catch (error) {
+      notify(error.message || '文献转换失败', 'error');
+    }
+    return;
+  }
+
+  const code = buildLatexTableCode({
+    rows: offer.parsed.rowCount,
+    cols: offer.parsed.colCount,
+    data: offer.parsed.rows,
+    style: 'booktabs',
+    alignChar: 'c'
+  });
+  editor.dispatch({
+    changes: { from: offer.from, to: offer.to, insert: code.trim() },
+    selection: { anchor: offer.from },
+    scrollIntoView: true
+  });
+  ensureBooktabsPackage();
+  editor.focus();
+  notify(`已转换为 ${offer.parsed.rowCount}×${offer.parsed.colCount} 学术三线表（可按 ⌘Z 撤销）`, 'success');
+}
+
+function updateTableEditBanner() {
+  const banner = $('#tableEditBanner');
+  const btn = $('#insertTable');
+  if (!banner || !btn) return;
+  const active = Boolean(state.editingTableRange && state.editingTableRange.file === state.activeFile);
+  banner.hidden = !active;
+  btn.textContent = active ? '更新原表格' : '插入表格';
+}
+
+function findLatexTableAroundCursor(doc, pos) {
+  const curLine = doc.lineAt(pos).number;
+  let tabStart = -1;
+  let tabEnd = -1;
+  for (let ln = curLine; ln >= Math.max(1, curLine - 80); ln--) {
+    if (/\\begin\{tabular\*?\}/.test(doc.line(ln).text)) { tabStart = ln; break; }
+    if (ln < curLine && /\\end\{tabular\*?\}/.test(doc.line(ln).text)) break;
+  }
+  if (tabStart < 0) return null;
+  for (let ln = curLine; ln <= Math.min(doc.lines, curLine + 80); ln++) {
+    if (/\\end\{tabular\*?\}/.test(doc.line(ln).text)) { tabEnd = ln; break; }
+  }
+  if (tabEnd < tabStart) return null;
+  // Also check enclosing \begin{table}...\end{table}
+  let outerStart = tabStart;
+  let outerEnd = tabEnd;
+  for (let ln = tabStart - 1; ln >= Math.max(1, tabStart - 12); ln--) {
+    if (/\\begin\{table\*?\}/.test(doc.line(ln).text)) { outerStart = ln; break; }
+    if (/\\end\{table\*?\}/.test(doc.line(ln).text)) break;
+  }
+  for (let ln = tabEnd + 1; ln <= Math.min(doc.lines, tabEnd + 12); ln++) {
+    if (/\\end\{table\*?\}/.test(doc.line(ln).text)) { outerEnd = ln; break; }
+    if (/\\begin\{table\*?\}/.test(doc.line(ln).text)) break;
+  }
+  return {
+    tabStart,
+    tabEnd,
+    outerStart,
+    outerEnd,
+    from: doc.line(outerStart).from,
+    to: doc.line(outerEnd).to,
+    tabFrom: doc.line(tabStart).from,
+    tabTo: doc.line(tabEnd).to
+  };
+}
+
+function splitLatexRowCells(rowStr) {
+  const cells = [];
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < rowStr.length; i++) {
+    const ch = rowStr[i];
+    if (ch === '\\' && i + 1 < rowStr.length) {
+      cur += ch + rowStr[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}' && depth > 0) depth--;
+    else if (ch === '&' && depth === 0) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function loadTableFromCursor() {
+  if (!state.activeFile?.endsWith('.tex')) { notify('请先打开 .tex 文件并将光标放在表格内', 'info'); return; }
+  const doc = editor.state.doc;
+  const hit = findLatexTableAroundCursor(doc, editor.state.selection.main.head);
+  if (!hit) {
+    notify('未在光标附近找到 \\begin{tabular}...\\end{tabular} 表格', 'info');
+    return;
+  }
+  const outerText = doc.sliceString(hit.from, hit.to);
+  const tabText = doc.sliceString(hit.tabFrom, hit.tabTo);
+  const caption = outerText.match(/\\caption\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/)?.[1]?.trim() || '';
+  const label = outerText.match(/\\label\{([^}]+)\}/)?.[1]?.trim() || '';
+  const style = /\\(?:toprule|midrule|bottomrule)/.test(tabText) ? 'booktabs' : 'grid';
+  const alignMatch = tabText.match(/\\begin\{tabular\*?\}(?:\{[^}]*\})?\{([^}]+)\}/);
+  const firstAlign = alignMatch?.[1]?.match(/[lcr]/)?.[0] || 'c';
+
+  const inner = tabText
+    .replace(/^[\s\S]*?\\begin\{tabular\*?\}(?:\[[^\]]*\])?(?:\{[^}]*\})?\{[^}]*\}/, '')
+    .replace(/\\end\{tabular\*?\}[\s\S]*$/, '');
+  const cleanLines = inner.split('\n').map(l => l.replace(/(?<!\\)%.*/, '').trim()).filter(Boolean);
+  const joined = cleanLines
+    .filter(l => !/^\\(?:toprule|midrule|bottomrule|hline|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})$/.test(l))
+    .join('\n');
+  const rawRows = joined.split(/\\\\(?:\s*\[[^\]]*\])?/)
+    .map(r => r.replace(/\\(?:toprule|midrule|bottomrule|hline|cline\{[^}]*\}|cmidrule(?:\([^)]*\))?\{[^}]*\})/g, '').trim())
+    .filter(Boolean);
+  if (!rawRows.length) {
+    notify('该表格暂无可解析的数据行', 'info');
+    return;
+  }
+  const parsedRows = rawRows.slice(0, 30).map(r => splitLatexRowCells(r).slice(0, 12));
+  const maxCols = Math.max(1, ...parsedRows.map(r => r.length));
+  tableData = parsedRows.map(r => Array.from({ length: maxCols }, (_, c) => r[c] || ''));
+  $('#tableRows').value = String(parsedRows.length);
+  $('#tableCols').value = String(maxCols);
+  $('#tableStyle').value = style;
+  $('#tableAlign').value = firstAlign;
+  $('#tableCaption').value = caption;
+  $('#tableLabel').value = label;
+  state.editingTableRange = { file: state.activeFile, from: hit.from, to: hit.to, originalText: outerText };
+  drawTableGrid();
+  updateTableEditBanner();
+  if (state.focusMode) toggleFocusMode(false);
+  showTab('insert');
+  notify(`已读取 ${parsedRows.length} 行 × ${maxCols} 列到表格设计器，修改后点「更新原表格」写回`, 'success');
+}
+
+function formatLatexTableAtCursor() {
+  if (!state.activeFile?.endsWith('.tex')) { notify('请先打开 .tex 文件', 'info'); return; }
+  const doc = editor.state.doc;
+  const hit = findLatexTableAroundCursor(doc, editor.state.selection.main.head);
+  if (!hit) { notify('请先将光标放在 \\begin{tabular}...\\end{tabular} 表格内部', 'info'); return; }
+  const lines = [];
+  for (let ln = hit.tabStart; ln <= hit.tabEnd; ln++) lines.push(doc.line(ln).text);
+  const rowIndices = [];
+  const parsedMap = new Map();
+  const colWidths = [];
+  lines.forEach((raw, idx) => {
+    if (idx === 0 || idx === lines.length - 1) return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('%') || /^\\(?:toprule|midrule|bottomrule|hline|cline|cmidrule)/.test(trimmed)) return;
+    if (!trimmed.includes('&')) return;
+    const indent = raw.match(/^(\s*)/)?.[1] || '    ';
+    const tailMatch = raw.match(/(\\\\.*)$/);
+    const tail = tailMatch ? tailMatch[1].trim() : '';
+    const body = tailMatch ? raw.slice(0, raw.length - tailMatch[1].length).trim() : trimmed;
+    const cells = splitLatexRowCells(body);
+    rowIndices.push(idx);
+    parsedMap.set(idx, { indent, cells, tail });
+    cells.forEach((c, ci) => {
+      colWidths[ci] = Math.max(colWidths[ci] || 0, c.length);
+    });
+  });
+  if (!rowIndices.length) { notify('该表格内没有需要对齐的 & 数据行', 'info'); return; }
+  const formatted = lines.map((raw, idx) => {
+    const info = parsedMap.get(idx);
+    if (!info) return raw;
+    const padded = info.cells.map((c, ci) => ci < info.cells.length - 1 ? c.padEnd(colWidths[ci], ' ') : c).join(' & ');
+    return `${info.indent}${padded}${info.tail ? ' ' + info.tail : ''}`;
+  }).join('\n');
+  editor.dispatch({ changes: { from: hit.tabFrom, to: hit.tabTo, insert: formatted }, scrollIntoView: true });
+  editor.focus();
+  notify(`已对齐表格中的 ${rowIndices.length} 行数据列`, 'success');
+}
+
 function ensureBooktabsPackage() {
   if (!state.activeFile?.endsWith('.tex')) return;
   const text = editor.state.doc.toString();
@@ -2936,26 +5951,37 @@ function ensureBooktabsPackage() {
 }
 
 function insertTable() {
+  if (!state.activeFile?.endsWith('.tex')) { notify('请先打开 .tex 文件', 'error'); return; }
   const rows = Number($('#tableRows').value), cols = Number($('#tableCols').value);
   const style = $('#tableStyle').value;
   const alignChar = $('#tableAlign').value || 'c';
   const caption = $('#tableCaption').value.trim();
   const label = $('#tableLabel').value.trim();
-
-  if (style === 'booktabs') {
-    ensureBooktabsPackage();
-    const headerRow = Array.from({ length: cols }, (_, c) => tableData[0]?.[c] || `指标 ${c + 1}`).join(' & ') + ' \\\\';
-    const dataRows = Array.from({ length: Math.max(1, rows - 1) }, (_, idx) => {
-      const r = idx + 1;
-      return '    ' + Array.from({ length: cols }, (_, c) => tableData[r]?.[c] || ' ').join(' & ') + ' \\\\';
-    }).join('\n');
-    insertSnippet(
-      `\n\\begin{table}[htbp]\n  \\centering\n${caption ? `  \\caption{${caption}}\n` : ''}${label ? `  \\label{${label}}\n` : ''}  \\begin{tabular}{${alignChar.repeat(cols)}}\n    \\toprule\n    ${headerRow}\n    \\midrule\n${dataRows}\n    \\bottomrule\n  \\end{tabular}\n\\end{table}\n`
-    );
-  } else {
-    const body = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => tableData[r]?.[c] || ' ').join(' & ') + ' \\\\ \\hline').join('\n');
-    insertSnippet(`\n\\begin{table}[htbp]\n  \\centering\n${caption ? `  \\caption{${caption}}\n` : ''}${label ? `  \\label{${label}}\n` : ''}  \\begin{tabular}{|${`${alignChar}|`.repeat(cols)}}\n    \\hline\n${body.split('\n').map(line => '    ' + line).join('\n')}\n  \\end{tabular}\n\\end{table}\n`);
+  const code = buildLatexTableCode({ rows, cols, data: tableData, style, alignChar, caption, label });
+  const editTarget = state.editingTableRange;
+  if (editTarget && editTarget.file === state.activeFile) {
+    const docText = editor.state.doc.toString();
+    const stillMatches = docText.slice(editTarget.from, editTarget.to) === editTarget.originalText;
+    const replacePos = stillMatches ? editTarget : (() => {
+      const idx = docText.indexOf(editTarget.originalText);
+      return idx >= 0 ? { from: idx, to: idx + editTarget.originalText.length } : null;
+    })();
+    state.editingTableRange = null;
+    updateTableEditBanner();
+    if (replacePos) {
+      editor.dispatch({
+        changes: { from: replacePos.from, to: replacePos.to, insert: code.trim() },
+        selection: { anchor: replacePos.from },
+        scrollIntoView: true
+      });
+      if (style === 'booktabs') ensureBooktabsPackage();
+      editor.focus();
+      notify('已更新编辑器中的原表格（可按 ⌘Z 撤销）', 'success');
+      return;
+    }
   }
+  if (style === 'booktabs') ensureBooktabsPackage();
+  insertSnippet(code);
 }
 
 function insertImage() {
@@ -3105,8 +6131,185 @@ function collectDirtyBuffers() {
   return buffers;
 }
 
-// One server-side pass keeps the citation panel, completions, project outline, and total word counts fresh;
-// the buffers being edited are handed over so unsaved changes count too.
+let bibImportTab = 'paste';
+
+function setBibImportTab(tab) {
+  bibImportTab = tab === 'form' ? 'form' : tab === 'fetch' ? 'fetch' : 'paste';
+  document.querySelectorAll('[data-bib-import-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.bibImportTab === bibImportTab);
+  });
+  $('#bibImportPastePane').hidden = bibImportTab !== 'paste';
+  $('#bibImportFetchPane').hidden = bibImportTab !== 'fetch';
+  $('#bibImportFormPane').hidden = bibImportTab !== 'form';
+}
+
+async function fetchBibtexFromInput() {
+  const input = $('#bibFetchInput');
+  const btn = $('#bibFetchBtn');
+  const query = input?.value.trim() || '';
+  if (!query) { notify('请先输入 DOI（如 10.1145/...）或 arXiv 编号', 'info'); input?.focus(); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+  try {
+    const res = await send('/api/bib/fetch', 'POST', { query }, { timeoutMs: 12_000 });
+    $('#bibImportRaw').value = res.bibtex;
+    setBibImportTab('paste');
+    notify(`已从 ${res.source === 'arxiv' ? 'arXiv' : 'DOI'} 获取 BibTeX，核对后点“保存并插入引用”即可`, 'success');
+  } catch (error) {
+    notify(error.message || '抓取 BibTeX 失败', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '获取'; }
+  }
+}
+
+function openQuickBibImport(prefillKey = '') {
+  if (!state.projectRoot) { askProject(); return; }
+  if (state.focusMode) toggleFocusMode(false);
+  showTab('references');
+  const box = $('#bibImportBox');
+  if (box) box.hidden = false;
+  if (prefillKey) {
+    setBibImportTab('form');
+    $('#bibFormKey').value = prefillKey;
+    $('#bibFormTitle').focus();
+  } else {
+    setBibImportTab('paste');
+    $('#bibImportRaw').focus();
+  }
+}
+
+function extractBibKeys(rawBib) {
+  const keys = [];
+  for (const m of rawBib.matchAll(/@([A-Za-z]+)\s*[{(]\s*([^,\s}]+)\s*,/g)) {
+    const type = m[1].toLowerCase();
+    if (type === 'comment' || type === 'preamble' || type === 'string') continue;
+    keys.push(m[2].trim());
+  }
+  return keys;
+}
+
+function splitBibEntriesRaw(rawBib) {
+  const blocks = [];
+  const starts = [...rawBib.matchAll(/(?:^|\n)\s*@[A-Za-z]+\s*[{(]/g)];
+  for (let i = 0; i < starts.length; i++) {
+    const from = starts[i].index;
+    const to = i + 1 < starts.length ? starts[i + 1].index : rawBib.length;
+    const block = rawBib.slice(from, to).trim();
+    const key = block.match(/^@([A-Za-z]+)\s*[{(]\s*([^,\s}]+)\s*,/)?.[2]?.trim();
+    if (key) blocks.push({ key, block });
+  }
+  return blocks;
+}
+
+function suggestBibKey(author, year, title) {
+  const firstAuthor = (author || '').split(/\band\b|[,，、]/i)[0]?.trim() || '';
+  const asciiAuthor = firstAuthor.replace(/[^A-Za-z]/g, '').toLowerCase().slice(0, 12);
+  const yr = (year || String(new Date().getFullYear())).replace(/[^0-9]/g, '').slice(0, 4) || String(new Date().getFullYear());
+  const asciiTitle = (title || '').replace(/[^A-Za-z0-9\s]/g, '').trim().split(/\s+/)[0]?.toLowerCase().slice(0, 10) || '';
+  const base = (asciiAuthor || 'ref') + yr + (asciiTitle ? asciiTitle : '');
+  const existing = new Set(state.references.map(r => r.key));
+  if (!existing.has(base)) return base;
+  for (let i = 2; i < 100; i++) {
+    if (!existing.has(`${base}_${i}`)) return `${base}_${i}`;
+  }
+  return `ref${yr}_${state.references.length + 1}`;
+}
+
+async function appendEntriesToBibFile(blocks) {
+  let bibPath = state.files.find(f => f.path === 'references.bib')?.path
+    || state.files.find(f => f.path.endsWith('.bib'))?.path
+    || null;
+  if (!bibPath) {
+    const created = await send('/api/file', 'POST', { path: 'references.bib', content: '% BibTeX 参考文献条目\n' });
+    bibPath = created.path;
+    state.files = (await request('/api/tree')).files;
+    renderTree();
+  }
+  const chunk = blocks.map(b => b.block.trim()).join('\n\n') + '\n';
+  if (state.activeFile === bibPath) {
+    const docLen = editor.state.doc.length;
+    const prefix = docLen > 0 && !editor.state.doc.sliceString(Math.max(0, docLen - 1), docLen).endsWith('\n') ? '\n\n' : '\n';
+    editor.dispatch({ changes: { from: docLen, to: docLen, insert: prefix + chunk } });
+    await saveFile({ silent: true });
+    return bibPath;
+  }
+  const existing = await request(`/api/file?path=${encodeURIComponent(bibPath)}`);
+  const oldText = existing.content || '';
+  const sep = oldText.length === 0 ? '' : oldText.endsWith('\n\n') ? '' : oldText.endsWith('\n') ? '\n' : '\n\n';
+  const nextText = oldText + sep + chunk;
+  const saved = await send('/api/file', 'PUT', { path: bibPath, content: nextText, mtimeMs: existing.mtimeMs });
+  fileSessions.delete(bibPath);
+  return saved.path || bibPath;
+}
+
+async function submitBibImport({ alsoInsert = false } = {}) {
+  if (!state.projectRoot) { askProject(); return; }
+  let blocks = [];
+  if (bibImportTab === 'paste') {
+    const raw = $('#bibImportRaw').value.trim();
+    if (!raw) { notify('请先粘贴 BibTeX 条目（以 @article{...} 开头）', 'info'); $('#bibImportRaw').focus(); return; }
+    blocks = splitBibEntriesRaw(raw);
+    if (!blocks.length) {
+      notify('未识别到有效的 BibTeX 条目（需包含 @类型{key, ...}）', 'error');
+      return;
+    }
+  } else {
+    const type = $('#bibFormType').value || 'article';
+    const title = $('#bibFormTitle').value.trim();
+    const author = $('#bibFormAuthor').value.trim();
+    const year = $('#bibFormYear').value.trim() || String(new Date().getFullYear());
+    const venue = $('#bibFormVenue').value.trim();
+    const rawKey = $('#bibFormKey').value.trim().replace(/\s+/g, '_');
+    if (!title) { notify('请填写文献标题', 'info'); $('#bibFormTitle').focus(); return; }
+    const key = rawKey || suggestBibKey(author, year, title);
+    const venueField = type === 'inproceedings' ? 'booktitle' : type === 'book' ? 'publisher' : type === 'phdthesis' ? 'school' : type === 'misc' ? 'howpublished' : 'journal';
+    const lines = [
+      `@${type}{${key},`,
+      `  title   = {${title}},`,
+      ...(author ? [`  author  = {${author}},`] : []),
+      ...(venue ? [`  ${venueField} = {${venue}},`] : []),
+      `  year    = {${year}}`,
+      `}`
+    ];
+    blocks = [{ key, block: lines.join('\n') }];
+  }
+
+  const existingKeys = new Set(state.references.map(r => r.key));
+  const fresh = [];
+  const skipped = [];
+  for (const item of blocks) {
+    if (existingKeys.has(item.key)) skipped.push(item.key);
+    else { existingKeys.add(item.key); fresh.push(item); }
+  }
+  const keysToInsert = blocks.map(b => b.key);
+
+  try {
+    let bibPath = 'references.bib';
+    if (fresh.length) {
+      bibPath = await appendEntriesToBibFile(fresh);
+    }
+    $('#bibImportRaw').value = '';
+    $('#bibFormKey').value = '';
+    $('#bibFormTitle').value = '';
+    $('#bibFormAuthor').value = '';
+    $('#bibFormVenue').value = '';
+    $('#bibImportBox').hidden = true;
+    await loadReferences({ silent: true });
+    if (alsoInsert && state.activeFile?.endsWith('.tex') && keysToInsert.length) {
+      const cmd = state.citeCommand || 'cite';
+      insertSnippet(`\\${cmd}{${keysToInsert.join(',')}}`);
+    }
+    const skipNote = skipped.length ? `（跳过已存在的 ${skipped.length} 条）` : '';
+    notify(
+      fresh.length
+        ? `已将 ${fresh.length} 条文献存入 ${bibPath}${skipNote}${alsoInsert && state.activeFile?.endsWith('.tex') ? ' 并插入引用' : ''}`
+        : `文献 ${skipped.join(', ')} 已存在${alsoInsert && state.activeFile?.endsWith('.tex') ? '，已直接插入引用' : ''}`,
+      'success'
+    );
+  } catch (error) {
+    notify(`导入文献失败：${error.message}`, 'error');
+  }
+}
+
 async function loadReferences({ silent = false } = {}) {
   if (!state.projectRoot) return;
   clearTimeout(referencesTimer);
@@ -3117,53 +6320,194 @@ async function loadReferences({ silent = false } = {}) {
     state.labels = data.labels || [];
     state.wordCounts = data.wordCounts || {};
     state.projectOutline = data.projectOutline || [];
+    state.uncitedCount = Number(data.uncitedCount) || 0;
+    state.duplicateLabelCount = Number(data.duplicateLabelCount) || 0;
+    state.health = data.health || { hasBib: false, undefinedCites: [], undefinedRefs: [], missingImages: [], missingInputs: [], todos: [], issueCount: 0 };
+    state.macros = data.macros || {};
     wordCountsEpoch++;
     const total = state.references.length + state.labels.length;
     $('#refTotalCount').textContent = total ? String(total) : '';
     let wordsTotal = 0;
     for (const entry of Object.values(state.wordCounts)) wordsTotal += entry?.total || 0;
+    if (state.sessionBaselineWords === null && wordsTotal > 0) state.sessionBaselineWords = wordsTotal;
     const signature = [
-      state.references.map(item => item.key).join(','),
-      state.labels.map(item => item.key).join(','),
+      state.references.map(item => `${item.key}:${item.citeCount || 0}`).join(','),
+      state.labels.map(item => `${item.key}:${item.refCount || 0}:${item.duplicate ? 1 : 0}`).join(','),
       state.projectOutline.length,
+      state.health.issueCount || 0,
+      state.health.todos?.length || 0,
       wordsTotal
     ].join('|');
     // 静默轮询（切标签 / 每次保存后）只在数据真的变了时重建面板，省下整段 DOM 重建
     if (!silent || signature !== referencesRenderedSignature) renderReferences();
+    refreshEditorDiagnostics();
     updateOutline();
     renderWordCount();
   } catch (error) { if (!silent) notify(error.message, 'error'); }
 }
 
+function buildHealthEntries() {
+  const h = state.health || {};
+  const entries = [];
+  if (h.hasBib) {
+    for (const item of h.undefinedCites || []) {
+      entries.push({ kind: 'error', tag: '缺失文献', title: `\\cite{${item.key}} 未在 .bib 中定义`, file: item.file, line: item.line, addBibKey: item.key });
+    }
+  }
+  for (const item of h.undefinedRefs || []) {
+    entries.push({ kind: 'error', tag: '断链引用', title: `\\ref{${item.key}} 找不到对应 \\label`, file: item.file, line: item.line });
+  }
+  for (const item of h.missingImages || []) {
+    entries.push({ kind: 'error', tag: '缺失图片', title: `找不到图片 ${item.target}`, file: item.file, line: item.line });
+  }
+  for (const item of h.missingInputs || []) {
+    entries.push({ kind: 'error', tag: '缺失章节', title: `找不到引入文件 ${item.target}`, file: item.file, line: item.line });
+  }
+  for (const item of state.labels || []) {
+    if (item.duplicate) {
+      entries.push({ kind: 'warn', tag: '重复标签', title: `\\label{${item.key}} 被重复定义`, file: item.file, line: item.line });
+    }
+  }
+  return entries;
+}
+
 function renderReferences() {
+  const healthEntries = buildHealthEntries();
+  const todos = state.health?.todos || [];
+  const filterBar = $('#refFilterBar');
+  if (filterBar) {
+    const hasFilterable = healthEntries.length > 0 || todos.length > 0 || state.uncitedCount > 0 || state.duplicateLabelCount > 0;
+    filterBar.hidden = !hasFilterable;
+    if (!hasFilterable && state.refFilter !== 'all') state.refFilter = 'all';
+    filterBar.querySelectorAll('[data-ref-filter]').forEach(btn => {
+      const f = btn.dataset.refFilter;
+      btn.classList.toggle('active', f === state.refFilter);
+      if (f === 'all') btn.textContent = '全部';
+      else if (f === 'health') {
+        btn.textContent = `🩺 体检 (${healthEntries.length})`;
+        btn.hidden = healthEntries.length === 0 && state.refFilter !== 'health';
+      } else if (f === 'todos') {
+        btn.textContent = `📝 待办 (${todos.length})`;
+        btn.hidden = todos.length === 0 && state.refFilter !== 'todos';
+      } else if (f === 'uncited') {
+        btn.textContent = `未引用 (${state.uncitedCount})`;
+        btn.hidden = state.uncitedCount === 0 && state.refFilter !== 'uncited';
+      } else if (f === 'duplicate') {
+        btn.textContent = `⚠️ 重复标签 (${state.duplicateLabelCount})`;
+        btn.hidden = state.duplicateLabelCount === 0 && state.refFilter !== 'duplicate';
+      }
+    });
+  }
+
   const query = state.refQuery.trim().toLowerCase();
-  const filteredBib = state.references.filter(item => !query || [item.key, item.title, item.author, item.year, item.file].some(val => val?.toLowerCase().includes(query)));
-  const filteredLabels = state.labels.filter(item => !query || [item.key, item.context, item.file].some(val => val?.toLowerCase().includes(query)));
+  const healthSection = $('#healthSection');
+  const healthList = $('#healthList');
+  const showHealth = state.refFilter === 'health' || state.refFilter === 'todos';
+  if (healthSection && healthList) {
+    healthSection.hidden = !showHealth;
+    if (showHealth) {
+      const listData = state.refFilter === 'todos'
+        ? todos.map(t => ({ kind: 'todo', tag: '待办', title: t.text, file: t.file, line: t.line }))
+        : healthEntries;
+      const filteredHealth = listData.filter(it => !query || `${it.tag} ${it.title} ${it.file}`.toLowerCase().includes(query));
+      $('#healthCount').textContent = String(filteredHealth.length);
+      healthList.replaceChildren();
+      if (!filteredHealth.length) {
+        const empty = document.createElement('p');
+        empty.className = 'reference-empty';
+        empty.textContent = state.refFilter === 'todos' ? '当前论文没有未完成的 TODO / 待补充 标记。' : '🎉 论文预检全部通过，没有断链引用或缺失资源！';
+        healthList.append(empty);
+      } else {
+        for (const item of filteredHealth) {
+          const card = document.createElement('div'); card.className = 'reference-card';
+          const button = document.createElement('button'); button.type = 'button'; button.className = 'reference-item health-item';
+          const top = document.createElement('div'); top.className = 'reference-key-row';
+          const tag = document.createElement('span');
+          tag.className = 'ref-badge ' + (item.kind === 'error' ? 'duplicate' : item.kind === 'warn' ? 'warn' : 'cited');
+          tag.textContent = item.tag;
+          const loc = document.createElement('span');
+          loc.className = 'health-loc';
+          loc.textContent = `${item.file}:${item.line}`;
+          top.append(tag, loc);
+          const title = document.createElement('div'); title.className = 'reference-title'; title.textContent = item.title;
+          button.append(top, title);
+          button.addEventListener('click', () => openFile(item.file, item.line));
+          card.append(button);
+          if (item.addBibKey) {
+            const addBtn = document.createElement('button');
+            addBtn.type = 'button';
+            addBtn.className = 'reference-jump-btn';
+            addBtn.title = `在 .bib 中新建 ${item.addBibKey}`;
+            addBtn.textContent = '＋';
+            addBtn.addEventListener('click', () => openQuickBibImport(item.addBibKey));
+            card.append(addBtn);
+          }
+          healthList.append(card);
+        }
+      }
+    }
+  }
+
+  const hideNormalLists = showHealth;
+  if ($('#bibSection')) $('#bibSection').hidden = hideNormalLists;
+  if ($('#labelSection')) $('#labelSection').hidden = hideNormalLists;
+
+  const citeCmd = state.citeCommand || 'cite';
+  const filteredBib = (state.refFilter === 'duplicate' || hideNormalLists)
+    ? []
+    : state.references.filter(item => {
+      if (state.refFilter === 'uncited' && (item.citeCount || 0) > 0) return false;
+      return !query || [item.key, item.title, item.author, item.venue, item.year, item.file].some(val => val?.toLowerCase().includes(query));
+    });
+  const filteredLabels = (state.refFilter === 'uncited' || hideNormalLists)
+    ? []
+    : state.labels.filter(item => {
+      if (state.refFilter === 'duplicate' && !item.duplicate) return false;
+      return !query || [item.key, item.context, item.snippet, item.file].some(val => val?.toLowerCase().includes(query));
+    });
 
   $('#bibCount').textContent = `${filteredBib.length}`;
   $('#labelCount').textContent = `${filteredLabels.length}`;
 
   const bibList = $('#bibList'); bibList.replaceChildren();
   if (!filteredBib.length) {
-    const empty = document.createElement('p'); empty.className = 'reference-empty'; empty.textContent = query ? '没有匹配的文献条目。' : '尚未找到 .bib 条目，可点上方按钮新建。'; bibList.append(empty);
+    const empty = document.createElement('p');
+    empty.className = 'reference-empty';
+    empty.textContent = state.refFilter === 'duplicate'
+      ? '当前仅筛选重复定义的 \\label 标签。'
+      : (query ? '没有匹配的文献条目。' : '尚未找到 .bib 条目，可点上方「粘贴 / 导入 BibTeX」快速添加。');
+    bibList.append(empty);
   } else {
     for (const item of filteredBib) {
       const card = document.createElement('div'); card.className = 'reference-card';
       const button = document.createElement('button'); button.type = 'button'; button.className = 'reference-item';
-      button.title = `点击插入 \\cite{${item.key}}`;
+      button.title = `点击插入 \\${citeCmd}{${item.key}}`;
+      const keyRow = document.createElement('div'); keyRow.className = 'reference-key-row';
       const key = document.createElement('strong'); key.textContent = item.key;
+      const badge = document.createElement('span');
+      const cites = Number(item.citeCount) || 0;
+      badge.className = 'ref-badge ' + (cites > 0 ? 'cited' : 'uncited');
+      badge.textContent = cites > 0 ? `被引 ${cites}` : '未引用';
+      keyRow.append(key, badge);
       if (item.title) {
         const title = document.createElement('div'); title.className = 'reference-title'; title.textContent = item.title;
-        button.append(key, title);
+        button.append(keyRow, title);
       } else {
-        button.append(key);
+        button.append(keyRow);
       }
       const meta = document.createElement('span');
-      meta.textContent = [item.author, item.year, item.type, `${item.file}${item.line ? `:${item.line}` : ''}`].filter(Boolean).join(' · ');
+      meta.textContent = [item.author, item.venue, item.year, `${item.file}${item.line ? `:${item.line}` : ''}`].filter(Boolean).join(' · ');
       const plus = document.createElement('span'); plus.className = 'reference-plus'; plus.textContent = '＋';
       button.append(meta, plus);
-      button.addEventListener('click', () => insertSnippet(`\\cite{${item.key}}`));
+      button.addEventListener('click', () => insertSnippet(`\\${citeCmd}{${item.key}}`));
       card.append(button);
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'reference-jump-btn';
+      renameBtn.title = `全篇重命名文献键 ${item.key}`;
+      renameBtn.textContent = '✎';
+      renameBtn.addEventListener('click', () => openSymbolRenameModal('cite', item.key));
+      card.append(renameBtn);
       if (item.file) {
         const jumpBtn = document.createElement('button');
         jumpBtn.type = 'button';
@@ -3179,20 +6523,45 @@ function renderReferences() {
 
   const labelList = $('#labelList'); labelList.replaceChildren();
   if (!filteredLabels.length) {
-    const empty = document.createElement('p'); empty.className = 'reference-empty'; empty.textContent = query ? '没有匹配的 \\label 标签。' : '尚未找到 \\label。'; labelList.append(empty);
+    const empty = document.createElement('p');
+    empty.className = 'reference-empty';
+    empty.textContent = state.refFilter === 'uncited'
+      ? '当前仅筛选未引用文献条目。'
+      : (query ? '没有匹配的 \\label 标签。' : '尚未找到 \\label。');
+    labelList.append(empty);
   } else {
     for (const item of filteredLabels) {
       const card = document.createElement('div'); card.className = 'reference-card';
       const button = document.createElement('button'); button.type = 'button'; button.className = 'reference-item';
       const cmd = item.key.startsWith('eq:') ? 'eqref' : 'ref';
       button.title = `点击插入 \\${cmd}{${item.key}}`;
+      const keyRow = document.createElement('div'); keyRow.className = 'reference-key-row';
       const key = document.createElement('strong'); key.textContent = item.key;
+      keyRow.append(key);
+      if (item.duplicate) {
+        const dupBadge = document.createElement('span');
+        dupBadge.className = 'ref-badge duplicate';
+        dupBadge.textContent = '⚠️ 重复';
+        keyRow.append(dupBadge);
+      }
+      const refs = Number(item.refCount) || 0;
+      const refBadge = document.createElement('span');
+      refBadge.className = 'ref-badge ' + (refs > 0 ? 'cited' : 'uncited');
+      refBadge.textContent = refs > 0 ? `引用 ${refs}` : '未引用';
+      keyRow.append(refBadge);
       const meta = document.createElement('span');
       meta.textContent = [`\\${cmd}`, item.context, `${item.file}${item.line ? `:${item.line}` : ''}`].filter(Boolean).join(' · ');
       const plus = document.createElement('span'); plus.className = 'reference-plus'; plus.textContent = '＋';
-      button.append(key, meta, plus);
+      button.append(keyRow, meta, plus);
       button.addEventListener('click', () => insertSnippet(`\\${cmd}{${item.key}}`));
       card.append(button);
+      const renameLabelBtn = document.createElement('button');
+      renameLabelBtn.type = 'button';
+      renameLabelBtn.className = 'reference-jump-btn';
+      renameLabelBtn.title = `全篇重命名标签 ${item.key}`;
+      renameLabelBtn.textContent = '✎';
+      renameLabelBtn.addEventListener('click', () => openSymbolRenameModal('label', item.key));
+      card.append(renameLabelBtn);
       if (item.file) {
         const jumpBtn = document.createElement('button');
         jumpBtn.type = 'button';
@@ -3209,9 +6578,11 @@ function renderReferences() {
   let wordsTotal = 0;
   for (const entry of Object.values(state.wordCounts)) wordsTotal += entry?.total || 0;
   referencesRenderedSignature = [
-    state.references.map(item => item.key).join(','),
-    state.labels.map(item => item.key).join(','),
+    state.references.map(item => `${item.key}:${item.citeCount || 0}`).join(','),
+    state.labels.map(item => `${item.key}:${item.refCount || 0}:${item.duplicate ? 1 : 0}`).join(','),
     state.projectOutline.length,
+    state.health?.issueCount || 0,
+    state.health?.todos?.length || 0,
     wordsTotal
   ].join('|');
 }
@@ -3222,12 +6593,22 @@ let searchActive = -1;
 function openSearch() {
   if (!state.projectRoot) { askProject(); return; }
   if ($('#quickOpenModal').open) $('#quickOpenModal').close();
+  if ($('#shortcutsModal')?.open) $('#shortcutsModal').close();
   const modal = $('#searchModal');
   modal.showModal();
   const input = $('#searchInput');
   input.focus();
   input.select();
   if (state.searchQuery) runSearch(); else { renderSearchResults(); $('#searchMeta').textContent = '输入关键词开始搜索，回车或点击结果可跳转到对应行。'; }
+}
+
+function openSearchWithQuery(query) {
+  if (!state.projectRoot) { askProject(); return; }
+  state.searchRegex = false;
+  $('#searchRegex')?.classList.remove('active');
+  state.searchQuery = query;
+  $('#searchInput').value = query;
+  openSearch();
 }
 
 function closeSearch() {
@@ -3253,7 +6634,16 @@ async function runSearch() {
   const query = $('#searchInput').value;
   state.searchQuery = query;
   clearTimeout(searchTimer);
-  if (!query) { searchMatches = []; searchActive = -1; renderSearchResults(); $('#searchMeta').textContent = '输入关键词开始搜索，回车或点击结果可跳转到对应行。'; $('#searchTruncated').textContent = ''; return; }
+  const expandBtn = $('#searchExpandAllBtn');
+  if (!query) {
+    searchMatches = [];
+    searchActive = -1;
+    renderSearchResults();
+    $('#searchMeta').textContent = '输入关键词开始搜索，回车或点击结果可跳转到对应行。';
+    $('#searchTruncated').textContent = '';
+    if (expandBtn) expandBtn.hidden = true;
+    return;
+  }
   $('#searchMeta').textContent = '正在搜索…';
   searchTimer = setTimeout(async () => {
     try {
@@ -3261,6 +6651,8 @@ async function runSearch() {
         query,
         caseSensitive: state.searchCaseSensitive,
         regex: state.searchRegex,
+        allFiles: state.searchAllFiles,
+        ...(state.searchAllFiles ? { maxFiles: 2000 } : {}),
         active: collectDirtyBuffers()
       }, { timeoutMs: 30_000 });
       // Ignore stale responses if the query changed while waiting
@@ -3268,6 +6660,7 @@ async function runSearch() {
       searchMatches = data.matches;
       searchActive = searchMatches.length ? 0 : -1;
       const fileCount = new Set(searchMatches.map(item => item.file)).size;
+      if (expandBtn) expandBtn.hidden = !(data.truncated && !state.searchAllFiles && !data.timedOut);
       // 「没扫完」不等于「没有」：超时或只扫了前 N 个文件时说成「没有找到匹配内容」，
       // 用户会以为那个词真的不存在——把没扫完谎报成没有，比慢更糟。三档文案分开写。
       if (searchMatches.length) {
@@ -3288,6 +6681,7 @@ async function runSearch() {
       renderSearchResults();
     } catch (error) {
       $('#searchMeta').textContent = error.message;
+      if (expandBtn) expandBtn.hidden = true;
       searchMatches = []; searchActive = -1;
       renderSearchResults();
     }
@@ -3342,13 +6736,848 @@ async function chooseSearchMatch(index) {
   }
 }
 
-// Quick Switcher (⌘P): jump to any file or section heading across the entire project
+async function replaceAcrossFiles() {
+  const query = $('#searchInput').value;
+  const replacement = $('#searchReplaceInput')?.value ?? '';
+  if (!query || !searchMatches.length) {
+    notify('当前没有可替换的搜索结果', 'info');
+    return;
+  }
+  const targetFiles = [...new Set(searchMatches.map(m => m.file))];
+  let pattern;
+  try {
+    const flags = state.searchCaseSensitive ? 'g' : 'gi';
+    const src = state.searchRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    pattern = new RegExp(src, flags);
+  } catch {
+    notify('正则表达式无效，无法替换', 'error');
+    return;
+  }
+  const ok = window.confirm(`确定将 ${targetFiles.length} 个文件中的匹配项「${query}」替换为「${replacement}」吗？\n（当前正在编辑的文件可用 ⌘Z 撤销）`);
+  if (!ok) return;
+
+  let replacedFiles = 0;
+  let totalCount = 0;
+  const failed = [];
+  for (const filePath of targetFiles) {
+    try {
+      if (filePath === state.activeFile) {
+        const oldContent = editor.state.doc.toString();
+        let count = 0;
+        const nextContent = oldContent.replace(pattern, (...args) => {
+          count++;
+          if (!state.searchRegex) return replacement;
+          // Use native regex replacement semantics on this single match
+          return args[0].replace(new RegExp(pattern.source, state.searchCaseSensitive ? '' : 'i'), replacement);
+        });
+        if (count > 0 && nextContent !== oldContent) {
+          editor.dispatch({ changes: { from: 0, to: oldContent.length, insert: nextContent } });
+          await saveFile({ silent: true });
+          replacedFiles++;
+          totalCount += count;
+        }
+      } else {
+        const data = await request(`/api/file?path=${encodeURIComponent(filePath)}`);
+        const oldContent = data.content || '';
+        let count = 0;
+        const nextContent = oldContent.replace(pattern, (...args) => {
+          count++;
+          if (!state.searchRegex) return replacement;
+          return args[0].replace(new RegExp(pattern.source, state.searchCaseSensitive ? '' : 'i'), replacement);
+        });
+        if (count > 0 && nextContent !== oldContent) {
+          await send('/api/file', 'PUT', { path: filePath, content: nextContent, mtimeMs: data.mtimeMs });
+          fileSessions.delete(filePath);
+          replacedFiles++;
+          totalCount += count;
+        }
+      }
+    } catch (error) {
+      failed.push(`${filePath}: ${error.message}`);
+    }
+  }
+  locateFileCache.clear();
+  scheduleReferences(120);
+  runSearch();
+  if (failed.length) {
+    notify(`已替换 ${replacedFiles} 个文件（${totalCount} 处），${failed.length} 个文件失败`, 'error');
+  } else {
+    notify(`跨文件替换完成：共修改 ${replacedFiles} 个文件（${totalCount} 处）`, 'success');
+  }
+}
+
+// =========================================================================
+// Studio Tools Menu, Snapshot Time Machine & Diff, F2 Symbol Rename,
+// Visual Preamble Manager, Submission Export & Writing Stats Popover
+// =========================================================================
+function closeStudioMenu() {
+  const menu = $('#studioMenu');
+  const btn = $('#studioMenuBtn');
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleStudioMenu(force) {
+  const menu = $('#studioMenu');
+  const btn = $('#studioMenuBtn');
+  if (!menu || !btn) return;
+  const open = force == null ? menu.hidden : Boolean(force);
+  menu.hidden = !open;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) {
+    const rect = btn.getBoundingClientRect();
+    const mw = menu.offsetWidth || 260;
+    const mh = menu.offsetHeight || 310;
+    const left = Math.max(10, Math.min(window.innerWidth - mw - 10, rect.right - mw));
+    const top = Math.max(10, Math.min(window.innerHeight - mh - 10, rect.bottom + 6));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+}
+
+// --- Line-by-line diff (bounded Myers/LCS over trimmed unchanged prefix/suffix) ---
+function buildLineDiff(oldText, newText) {
+  const a = String(oldText ?? '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(newText ?? '').replace(/\r\n/g, '\n').split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA--; endB--; }
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  const ops = [];
+  for (let i = 0; i < start; i++) ops.push({ type: 'eq', oldLine: i + 1, newLine: i + 1, text: a[i] });
+
+  if (midA.length * midB.length <= 260_000) {
+    const n = midA.length;
+    const m = midB.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: 'eq', oldLine: start + i + 1, newLine: start + j + 1, text: midA[i] });
+        i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', oldLine: start + i + 1, newLine: null, text: midA[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+        j++;
+      }
+    }
+    while (i < n) { ops.push({ type: 'del', oldLine: start + i + 1, newLine: null, text: midA[i] }); i++; }
+    while (j < m) { ops.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] }); j++; }
+  } else {
+    for (let i = 0; i < midA.length; i++) ops.push({ type: 'del', oldLine: start + i + 1, newLine: null, text: midA[i] });
+    for (let j = 0; j < midB.length; j++) ops.push({ type: 'add', oldLine: null, newLine: start + j + 1, text: midB[j] });
+  }
+
+  for (let k = 0; k < a.length - 1 - endA; k++) {
+    ops.push({ type: 'eq', oldLine: endA + 2 + k, newLine: endB + 2 + k, text: a[endA + 1 + k] });
+  }
+  return ops;
+}
+
+// --- Local Snapshot Time Machine ---
+let snapshotItems = [];
+let selectedSnapshotId = null;
+let selectedSnapshotFile = null;
+
+function formatSnapTime(ts) {
+  try {
+    return new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch { return ''; }
+}
+
+async function openSnapshotModal() {
+  closeStudioMenu();
+  if (!state.projectRoot) { askProject(); return; }
+  if (state.dirty) await saveFile({ silent: true });
+  const modal = $('#snapshotModal');
+  if (!modal) return;
+  if (!modal.open) modal.showModal();
+  await refreshSnapshotsList();
+  $('#snapshotLabelInput')?.focus();
+}
+
+async function refreshSnapshotsList({ keepSelection = true } = {}) {
+  try {
+    const data = await request('/api/snapshots');
+    snapshotItems = data.snapshots || [];
+    $('#snapshotCount').textContent = String(snapshotItems.length);
+    const list = $('#snapshotList');
+    list.replaceChildren();
+    if (!snapshotItems.length) {
+      const empty = document.createElement('div');
+      empty.className = 'tree-empty';
+      empty.textContent = '还没有历史快照。在上方输入说明点「＋ 保存快照」，即可随时留档与逐行对比。';
+      list.append(empty);
+      selectedSnapshotId = null;
+      selectedSnapshotFile = null;
+      $('#snapshotFilesPills').replaceChildren();
+      $('#snapshotDiffActions').hidden = true;
+      $('#snapshotDiffView').innerHTML = '<div class="tree-empty">创建第一个快照后，这里将展示逐行差异对比。</div>';
+      return;
+    }
+    for (const snap of snapshotItems) {
+      const card = document.createElement('div');
+      card.className = 'snapshot-item' + (snap.id === selectedSnapshotId ? ' active' : '');
+      const mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'snapshot-item-btn';
+      const title = document.createElement('strong');
+      title.textContent = snap.label || '手动快照';
+      const meta = document.createElement('span');
+      const kindTag = snap.trigger === 'compile' ? '编译' : snap.trigger === 'auto' ? '自动备份' : '里程碑';
+      meta.textContent = `${kindTag} · ${formatSnapTime(snap.createdAt)} · ${snap.fileCount} 文件`;
+      mainBtn.append(title, meta);
+      mainBtn.addEventListener('click', () => selectSnapshot(snap.id));
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'snapshot-del-btn';
+      delBtn.title = '删除该快照';
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', e => { e.stopPropagation(); removeSnapshot(snap.id); });
+      card.append(mainBtn, delBtn);
+      list.append(card);
+    }
+    const targetId = (keepSelection && snapshotItems.some(s => s.id === selectedSnapshotId)) ? selectedSnapshotId : snapshotItems[0].id;
+    await selectSnapshot(targetId);
+  } catch (error) {
+    notify(error.message || '读取快照列表失败', 'error');
+  }
+}
+
+async function createManualSnapshot() {
+  if (!state.projectRoot) return;
+  if (state.dirty && !(await saveFile({ silent: true }))) return;
+  const input = $('#snapshotLabelInput');
+  const label = input?.value.trim() || `里程碑 ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
+  try {
+    const res = await send('/api/snapshots', 'POST', { label, trigger: 'manual' });
+    if (input) input.value = '';
+    selectedSnapshotId = res.snapshot?.id || null;
+    await refreshSnapshotsList({ keepSelection: true });
+    notify(`已保存本地快照「${label}」`, 'success');
+  } catch (error) {
+    notify(error.message || '创建快照失败', 'error');
+  }
+}
+
+async function selectSnapshot(id) {
+  selectedSnapshotId = id;
+  document.querySelectorAll('#snapshotList .snapshot-item').forEach((el, idx) => {
+    el.classList.toggle('active', snapshotItems[idx]?.id === id);
+  });
+  try {
+    const detail = await request(`/api/snapshots/detail?id=${encodeURIComponent(id)}`);
+    const pills = $('#snapshotFilesPills');
+    pills.replaceChildren();
+    const files = detail.files || [];
+    const sorted = [...files].sort((a, b) => {
+      const rank = s => s === 'modified' ? 0 : s === 'deleted-now' ? 1 : s === 'added-now' ? 2 : 3;
+      return rank(a.status) - rank(b.status) || a.path.localeCompare(b.path, 'zh-CN');
+    });
+    const statusMap = { modified: '已修改', 'deleted-now': '当前已删', 'added-now': '新增文件', same: '无变化' };
+    for (const f of sorted) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `snap-file-pill status-${f.status}`;
+      btn.dataset.snapFile = f.path;
+      btn.textContent = `${f.path} (${statusMap[f.status] || f.status})`;
+      btn.addEventListener('click', () => loadSnapshotFileDiff(id, f.path, f.inSnapshot));
+      pills.append(btn);
+    }
+    $('#snapshotDiffActions').hidden = false;
+    const initial = sorted.find(f => f.status === 'modified') || sorted.find(f => f.path === state.activeFile) || sorted[0];
+    if (initial) await loadSnapshotFileDiff(id, initial.path, initial.inSnapshot);
+    else $('#snapshotDiffView').innerHTML = '<div class="tree-empty">该快照内没有文本文件。</div>';
+  } catch (error) {
+    notify(error.message || '加载快照详情失败', 'error');
+  }
+}
+
+async function loadSnapshotFileDiff(id, filePath, inSnapshot = true) {
+  selectedSnapshotFile = filePath;
+  document.querySelectorAll('#snapshotFilesPills .snap-file-pill').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.snapFile === filePath);
+  });
+  $('#restoreSingleFileBtn').disabled = !inSnapshot;
+  try {
+    const data = await request(`/api/snapshots/file?id=${encodeURIComponent(id)}&path=${encodeURIComponent(filePath)}`);
+    const view = $('#snapshotDiffView');
+    view.replaceChildren();
+    if (data.snapshotContent === data.currentContent && data.existsInSnapshot && data.existsOnDisk) {
+      const same = document.createElement('div');
+      same.className = 'diff-same-banner';
+      same.textContent = `✓ ${filePath} 当前内容与该快照完全一致（共 ${data.currentContent.split('\n').length} 行）。`;
+      view.append(same);
+      return;
+    }
+    const ops = buildLineDiff(data.snapshotContent, data.currentContent);
+    const added = ops.filter(o => o.type === 'add').length;
+    const removed = ops.filter(o => o.type === 'del').length;
+    const summary = document.createElement('div');
+    summary.className = 'diff-summary-bar';
+    summary.innerHTML = `<span><strong>${filePath}</strong>：快照 → 当前工作区</span><span class="diff-counts"><em class="diff-c-del">-${removed}</em> <em class="diff-c-add">+${added}</em></span>`;
+    view.append(summary);
+
+    // Show changed lines with ±3 lines of surrounding context
+    const changedIdx = new Set();
+    ops.forEach((op, idx) => {
+      if (op.type !== 'eq') {
+        for (let k = Math.max(0, idx - 3); k <= Math.min(ops.length - 1, idx + 3); k++) changedIdx.add(k);
+      }
+    });
+    const table = document.createElement('div');
+    table.className = 'diff-lines';
+    let lastShown = -1;
+    let rendered = 0;
+    for (let idx = 0; idx < ops.length; idx++) {
+      if (!changedIdx.has(idx)) continue;
+      if (rendered > 450) {
+        const more = document.createElement('div');
+        more.className = 'diff-hunk-sep';
+        more.textContent = '… 差异行数较多，已截断显示前 450 行 …';
+        table.append(more);
+        break;
+      }
+      if (lastShown >= 0 && idx > lastShown + 1) {
+        const sep = document.createElement('div');
+        sep.className = 'diff-hunk-sep';
+        sep.textContent = `··· 跳过 ${idx - lastShown - 1} 行未改动内容 ···`;
+        table.append(sep);
+      }
+      lastShown = idx;
+      rendered++;
+      const op = ops[idx];
+      const row = document.createElement('div');
+      row.className = `diff-line diff-${op.type}`;
+      const lnOld = document.createElement('span');
+      lnOld.className = 'diff-ln';
+      lnOld.textContent = op.oldLine ? String(op.oldLine) : '';
+      const lnNew = document.createElement('span');
+      lnNew.className = 'diff-ln';
+      lnNew.textContent = op.newLine ? String(op.newLine) : '';
+      const sign = document.createElement('span');
+      sign.className = 'diff-sign';
+      sign.textContent = op.type === 'add' ? '+' : op.type === 'del' ? '−' : ' ';
+      const code = document.createElement('span');
+      code.className = 'diff-code';
+      code.textContent = op.text;
+      row.append(lnOld, lnNew, sign, code);
+      table.append(row);
+    }
+    view.append(table);
+  } catch (error) {
+    notify(error.message || '加载文件对比失败', 'error');
+  }
+}
+
+async function restoreFromSnapshot({ singleFile = false } = {}) {
+  if (!selectedSnapshotId) return;
+  if (state.compiling) { notify('编译正在进行，请稍候再恢复快照', 'error'); return; }
+  const target = singleFile ? selectedSnapshotFile : null;
+  const label = snapshotItems.find(s => s.id === selectedSnapshotId)?.label || selectedSnapshotId;
+  const msg = target
+    ? `确定将「${target}」恢复到快照「${label}」的版本？系统会自动先为当前内容创建一份安全备份。`
+    : `确定将全项目恢复到快照「${label}」的状态？系统会自动先为当前内容创建一份安全备份。`;
+  if (!window.confirm(msg)) return;
+  try {
+    const res = await send('/api/snapshots/restore', 'POST', { id: selectedSnapshotId, ...(target ? { path: target } : {}) });
+    fileSessions.clear();
+    const tree = await request('/api/tree');
+    state.files = tree.files;
+    renderTree(); renderOpenTabs(); renderRootPicker();
+    if (state.activeFile && state.files.some(f => f.path === state.activeFile)) {
+      await reloadActiveFileFromDisk();
+    }
+    await loadReferences({ silent: true });
+    await refreshSnapshotsList({ keepSelection: false });
+    notify(`已恢复 ${res.restoredFiles?.length || 1} 个文件（并自动创建了恢复前安全备份）`, 'success');
+  } catch (error) {
+    notify(error.message || '恢复快照失败', 'error');
+  }
+}
+
+async function removeSnapshot(id) {
+  if (!window.confirm('确定删除这条本地快照？删除后不可找回。')) return;
+  try {
+    await request(`/api/snapshots?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await refreshSnapshotsList({ keepSelection: true });
+    notify('已删除快照');
+  } catch (error) {
+    notify(error.message || '删除快照失败', 'error');
+  }
+}
+
+// --- Cross-File Atomic Symbol Rename (F2) ---
+let renamePreviewTimer = null;
+
+function triggerRenameAtCursor() {
+  if (!state.projectRoot) { askProject(); return; }
+  if (state.activeFile?.endsWith('.tex')) {
+    const pos = editor.state.selection.main.head;
+    const resolved = resolveLatexCommandAtPos(editor.state.doc, pos);
+    if (resolved && (resolved.kind === 'label' || resolved.kind === 'ref')) {
+      openSymbolRenameModal('label', resolved.target);
+      return;
+    }
+    if (resolved && resolved.kind === 'cite') {
+      openSymbolRenameModal('cite', resolved.target);
+      return;
+    }
+  }
+  openSymbolRenameModal('label', '');
+}
+
+function openSymbolRenameModal(kind = 'label', fromKey = '') {
+  closeStudioMenu();
+  if (!state.projectRoot) { askProject(); return; }
+  const modal = $('#renameSymbolModal');
+  if (!modal) return;
+  $('#renameSymbolKind').value = kind === 'cite' ? 'cite' : 'label';
+  $('#renameSymbolFrom').value = fromKey || '';
+  $('#renameSymbolTo').value = fromKey || '';
+  $('#renameSymbolWarning').hidden = true;
+  $('#renameSymbolApply').disabled = true;
+  $('#renameSymbolPreview').textContent = '修改「新名称」后将自动扫描全项目并预览所有受影响的文件与行号。';
+  if (!modal.open) modal.showModal();
+  const focusEl = fromKey ? $('#renameSymbolTo') : $('#renameSymbolFrom');
+  focusEl.focus();
+  focusEl.select();
+}
+
+async function previewSymbolRename() {
+  const kind = $('#renameSymbolKind').value;
+  const fromKey = $('#renameSymbolFrom').value.trim();
+  const toKey = $('#renameSymbolTo').value.trim();
+  const box = $('#renameSymbolPreview');
+  const warn = $('#renameSymbolWarning');
+  const applyBtn = $('#renameSymbolApply');
+  warn.hidden = true;
+  applyBtn.disabled = true;
+  if (!fromKey || !toKey || fromKey === toKey) {
+    box.textContent = '请输入不同的原名称与新名称以预览全篇改动。';
+    return;
+  }
+  if (state.dirty) await saveFile({ silent: true });
+  box.textContent = '正在扫描全项目引用…';
+  try {
+    const res = await send('/api/refactor/rename', 'POST', { kind, fromKey, toKey, dryRun: true });
+    if (res.conflictWarning) {
+      warn.textContent = `⚠️ ${res.conflictWarning}`;
+      warn.hidden = false;
+    }
+    box.replaceChildren();
+    if (!res.totalReplacements) {
+      box.textContent = `未在项目中找到任何匹配的 ${kind === 'cite' ? '文献键' : '标签'}「${fromKey}」。`;
+      return;
+    }
+    const header = document.createElement('div');
+    header.className = 'rename-preview-head';
+    header.textContent = `将同步更新 ${res.filesAffected.length} 个文件中的 ${res.totalReplacements} 处引用：`;
+    box.append(header);
+    for (const file of res.filesAffected) {
+      const group = document.createElement('div');
+      group.className = 'rename-preview-file';
+      const fTitle = document.createElement('strong');
+      fTitle.textContent = `${file.path}（${file.count} 处）`;
+      group.append(fTitle);
+      for (const ln of file.previewLines || []) {
+        const lineEl = document.createElement('div');
+        lineEl.className = 'rename-preview-line';
+        lineEl.textContent = `L${ln.line}: ${ln.after}`;
+        group.append(lineEl);
+      }
+      box.append(group);
+    }
+    applyBtn.disabled = false;
+    applyBtn.textContent = `确认同步重命名（${res.totalReplacements} 处）`;
+  } catch (error) {
+    box.textContent = error.message || '预览失败';
+  }
+}
+
+async function applySymbolRename() {
+  const kind = $('#renameSymbolKind').value;
+  const fromKey = $('#renameSymbolFrom').value.trim();
+  const toKey = $('#renameSymbolTo').value.trim();
+  if (!fromKey || !toKey || fromKey === toKey) return;
+  if (state.dirty && !(await saveFile({ silent: true }))) return;
+  try {
+    const res = await send('/api/refactor/rename', 'POST', { kind, fromKey, toKey, dryRun: false });
+    $('#renameSymbolModal').close();
+    fileSessions.clear();
+    if (state.activeFile && (res.modifiedFiles || []).includes(state.activeFile)) {
+      await reloadActiveFileFromDisk();
+    }
+    await loadReferences({ silent: true });
+    notify(`已完成全篇重命名：${fromKey} → ${toKey}（更新 ${res.modifiedFiles.length} 个文件共 ${res.totalReplacements} 处）`, 'success');
+  } catch (error) {
+    notify(error.message || '全篇重命名失败', 'error');
+  }
+}
+
+// --- Visual Preamble & Academic Package Manager ---
+const ACADEMIC_PACKAGES = [
+  { pkg: 'booktabs', desc: '学术三线表（\\toprule / \\midrule / \\bottomrule）', cat: '图表' },
+  { pkg: 'amsmath', desc: '多行公式 align、矩阵、\\text 等核心数学排版', cat: '数学' },
+  { pkg: 'amssymb', desc: '实数集 \\mathbb{R} 等扩展数学符号', cat: '数学' },
+  { pkg: 'bm', desc: '数学矢量/矩阵粗斜体 \\bm{x}', cat: '数学' },
+  { pkg: 'graphicx', desc: '插入图片 \\includegraphics', cat: '图表' },
+  { pkg: 'subcaption', desc: '多子图并排 subfigure / subtable', cat: '图表' },
+  { pkg: 'multirow', desc: '表格跨行合并单元格 \\multirow', cat: '图表' },
+  { pkg: 'float', desc: '强制图表就地浮动位置 [H]', cat: '图表' },
+  { pkg: 'hyperref', desc: 'PDF 书签目录与可点击交叉引用超链接', cat: '结构' },
+  { pkg: 'cleveref', desc: '智能交叉引用 \\cref 自动补齐图/表/公式前缀', cat: '结构' },
+  { pkg: 'natbib', desc: '作者-年份引用风格 \\citet / \\citep', cat: '文献' },
+  { pkg: 'geometry', desc: '页边距与纸张尺寸精确设置', cat: '版式' },
+  { pkg: 'setspace', desc: '1.5 倍 / 双倍行距控制 \\onehalfspacing', cat: '版式' },
+  { pkg: 'xcolor', desc: '文字与表格高亮配色支持', cat: '版式' },
+  { pkg: 'enumitem', desc: '自定义列表间距与编号样式', cat: '版式' },
+  { pkg: 'siunitx', desc: '国际单位制与表格小数点对齐 S 列', cat: '科学' },
+  { pkg: 'algorithm2e', desc: '论文伪代码算法框环境', cat: '算法' },
+  { pkg: 'listings', desc: '源代码高亮代码块环境', cat: '算法' }
+];
+
+async function openPreambleModal() {
+  closeStudioMenu();
+  if (!state.projectRoot) { askProject(); return; }
+  const targetFile = state.rootFile || state.activeFile;
+  if (!targetFile?.endsWith('.tex')) { notify('请先打开或指定一个 .tex 编译主文件', 'info'); return; }
+  if (state.activeFile !== targetFile) await openFile(targetFile);
+  if (state.activeFile !== targetFile) return;
+  const modal = $('#preambleModal');
+  if (!modal) return;
+  $('#preambleModalSub').innerHTML = `管理主文件 <code>${targetFile}</code> 导言区已加载的 <code>\\usepackage</code> 宏包，一键启用或移除（可用 ⌘Z 撤销）。`;
+  renderPreamblePackagesGrid();
+  if (!modal.open) modal.showModal();
+}
+
+function getLoadedPreamblePackages(texText) {
+  const docStart = texText.indexOf('\\begin{document}');
+  const preamble = docStart >= 0 ? texText.slice(0, docStart) : texText;
+  const loaded = new Set();
+  for (const line of preamble.split('\n')) {
+    const clean = line.replace(/(?<!\\)%.*/, '');
+    for (const m of clean.matchAll(/\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}/g)) {
+      for (const name of m[1].split(',')) {
+        const trimmed = name.trim();
+        if (trimmed) loaded.add(trimmed);
+      }
+    }
+  }
+  return loaded;
+}
+
+function renderPreamblePackagesGrid() {
+  const grid = $('#preamblePackagesGrid');
+  if (!grid) return;
+  const text = editor.state.doc.toString();
+  const loaded = getLoadedPreamblePackages(text);
+  grid.replaceChildren();
+  for (const item of ACADEMIC_PACKAGES) {
+    const isLoaded = loaded.has(item.pkg);
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'preamble-pkg-card' + (isLoaded ? ' loaded' : '');
+    card.dataset.pkg = item.pkg;
+    card.innerHTML = `<div class="preamble-pkg-top"><strong>${item.pkg}</strong><span class="preamble-pkg-badge">${isLoaded ? '✓ 已加载' : '＋ 添加'}</span></div><small>${item.desc}</small>`;
+    card.addEventListener('click', () => togglePreamblePackage(item.pkg));
+    grid.append(card);
+  }
+}
+
+async function togglePreamblePackage(pkg) {
+  const text = editor.state.doc.toString();
+  const loaded = getLoadedPreamblePackages(text);
+  if (!loaded.has(pkg)) {
+    await addPackageToPreamble(pkg);
+    renderPreamblePackagesGrid();
+    return;
+  }
+  // Remove standalone \usepackage[...]{pkg} line safely inside preamble
+  const docStart = text.indexOf('\\begin{document}');
+  const searchEnd = docStart >= 0 ? docStart : text.length;
+  const preamble = text.slice(0, searchEnd);
+  const esc = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lineRe = new RegExp(`^[^%\\n]*\\\\usepackage(?:\\[[^\\]]*\\])?\\{\\s*${esc}\\s*\\}[ \\t]*(?:%[^\\n]*)?\\r?\\n?`, 'm');
+  const m = preamble.match(lineRe);
+  if (!m) {
+    notify(`${pkg} 与其他宏包写在同一行 \\usepackage{...,${pkg}} 中，请在编辑器里手动调整`, 'info');
+    return;
+  }
+  editor.dispatch({ changes: { from: m.index, to: m.index + m[0].length, insert: '' } });
+  renderPreamblePackagesGrid();
+  notify(`已从导言区移除 \\usepackage{${pkg}}（可用 ⌘Z 撤销）`, 'info');
+}
+
+// --- Academic Submission Export Studio ---
+let lastFlattenedTex = '';
+
+async function openExportModal() {
+  closeStudioMenu();
+  if (!state.projectRoot) { askProject(); return; }
+  if (state.dirty) await saveFile({ silent: true });
+  const modal = $('#exportModal');
+  if (!modal) return;
+  lastFlattenedTex = '';
+  $('#flattenPreview').hidden = true;
+  $('#flattenMeta').hidden = true;
+  $('#copyFlattenedBtn').disabled = true;
+  $('#downloadFlattenedBtn').disabled = true;
+  if (!modal.open) modal.showModal();
+}
+
+function downloadZipBundle() {
+  if (!state.projectRoot) return;
+  const includePdf = $('#exportIncludePdf')?.checked ? '1' : '0';
+  const root = state.rootFile || '';
+  const url = `/api/export/bundle?rootFile=${encodeURIComponent(root)}&includePdf=${includePdf}`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  notify('正在下载干净的投稿源码压缩包 (.zip)…', 'success');
+}
+
+async function runFlattenPreview() {
+  if (!state.projectRoot || !state.rootFile) { notify('请先指定一个 .tex 编译主文件', 'error'); return; }
+  if (state.dirty && !(await saveFile({ silent: true }))) return;
+  const stripComments = Boolean($('#exportStripComments')?.checked);
+  const btn = $('#generateFlattenBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '合并中…'; }
+  try {
+    const res = await send('/api/export/flatten', 'POST', { rootFile: state.rootFile, stripComments }, { timeoutMs: 30_000 });
+    lastFlattenedTex = res.content || '';
+    const preview = $('#flattenPreview');
+    const meta = $('#flattenMeta');
+    preview.value = lastFlattenedTex;
+    preview.hidden = false;
+    meta.hidden = false;
+    meta.textContent = `✓ 已递归合并 ${res.filesMerged.length} 个文件（${res.filesMerged.join(' + ')}），共 ${res.lineCount.toLocaleString()} 行 · ${(res.bytes / 1024).toFixed(1)} KB`;
+    $('#copyFlattenedBtn').disabled = false;
+    $('#downloadFlattenedBtn').disabled = false;
+    notify(`已合并 ${res.filesMerged.length} 个 .tex 文件`, 'success');
+  } catch (error) {
+    notify(error.message || '合并单文件失败', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '生成合并预览'; }
+  }
+}
+
+// --- Interactive Writing Stats & Session Goal Popover ---
+function computeTotalProjectWords() {
+  const activeWords = statsCache.total || 0;
+  let total = activeWords;
+  for (const [p, entry] of Object.entries(state.wordCounts || {})) {
+    if (p === state.activeFile) continue;
+    total += entry?.total || 0;
+  }
+  return total;
+}
+
+function toggleStatsPopover(force) {
+  const pop = $('#statsPopover');
+  if (!pop) return;
+  const open = force == null ? pop.hidden : Boolean(force);
+  if (!open || !state.activeFile) { pop.hidden = true; return; }
+  renderStatsPopover();
+  pop.hidden = false;
+}
+
+function renderStatsPopover() {
+  const pop = $('#statsPopover');
+  if (!pop) return;
+  const totalWords = computeTotalProjectWords();
+  const base = state.sessionBaselineWords ?? totalWords;
+  const delta = totalWords - base;
+  const deltaText = delta > 0 ? `+${delta.toLocaleString()} 字` : delta < 0 ? `${delta.toLocaleString()} 字` : '0 字';
+  const estPages = Math.max(1, Math.round(totalWords / 650));
+  const estMinutes = Math.max(1, Math.round(totalWords / 450));
+
+  const perFile = [];
+  for (const [p, entry] of Object.entries(state.wordCounts || {})) {
+    if (p === state.activeFile) continue;
+    perFile.push({ path: p, total: entry?.total || 0 });
+  }
+  if (state.activeFile?.endsWith('.tex')) {
+    perFile.push({ path: state.activeFile, total: statsCache.total || 0 });
+  }
+  perFile.sort((a, b) => b.total - a.total);
+  const maxFileWords = Math.max(1, perFile[0]?.total || 1);
+
+  pop.replaceChildren();
+  const head = document.createElement('div');
+  head.className = 'stats-pop-head';
+  head.innerHTML = `<strong>📊 论文写作统计</strong><button type="button" class="stats-pop-close" aria-label="关闭统计">×</button>`;
+  head.querySelector('.stats-pop-close').addEventListener('click', () => toggleStatsPopover(false));
+
+  const metrics = document.createElement('div');
+  metrics.className = 'stats-pop-metrics';
+  metrics.innerHTML = `
+    <div><span>全篇总字数</span><strong>${totalWords.toLocaleString()}</strong></div>
+    <div><span>本次净增</span><strong class="${delta > 0 ? 'pos' : ''}">${deltaText}</strong></div>
+    <div><span>估算篇幅</span><strong>~${estPages} 页 · ${estMinutes} 分钟读完</strong></div>
+  `;
+
+  const goalRow = document.createElement('div');
+  goalRow.className = 'stats-goal-row';
+  const goalPct = state.dailyWordGoal > 0 ? Math.min(100, Math.round((totalWords / state.dailyWordGoal) * 100)) : 0;
+  goalRow.innerHTML = `
+    <div class="stats-goal-top">
+      <label>目标字数 <input id="statsGoalInput" type="number" min="0" max="200000" step="500" value="${state.dailyWordGoal || ''}" placeholder="如 8000" /></label>
+      <span>${state.dailyWordGoal > 0 ? `${goalPct}%` : '未设目标'}</span>
+    </div>
+    ${state.dailyWordGoal > 0 ? `<div class="stats-goal-track"><div class="stats-goal-fill" style="width:${goalPct}%"></div></div>` : ''}
+  `;
+  goalRow.querySelector('#statsGoalInput').addEventListener('change', event => {
+    const val = Math.max(0, Math.min(200000, Math.floor(Number(event.target.value) || 0)));
+    state.dailyWordGoal = val;
+    try { localStorage.setItem('yantai:wordGoal', String(val)); } catch {}
+    renderStatsPopover();
+  });
+
+  const breakdown = document.createElement('div');
+  breakdown.className = 'stats-breakdown';
+  for (const item of perFile.slice(0, 8)) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'stats-file-row';
+    const pct = Math.max(4, Math.round((item.total / maxFileWords) * 100));
+    row.innerHTML = `<span class="stats-file-name">${item.path}</span><span class="stats-file-bar"><i style="width:${pct}%"></i></span><span class="stats-file-num">${item.total.toLocaleString()}</span>`;
+    row.addEventListener('click', () => { toggleStatsPopover(false); openFile(item.path); });
+    breakdown.append(row);
+  }
+
+  pop.append(head, metrics, goalRow, breakdown);
+}
+
+// Super Command & Navigation Palette (⌘P / ⌘K):
+//   > commands · @ insert citation · # insert/jump label · : line number · plain files + headings + commands
 let quickOpenItems = [];
 let quickOpenActive = 0;
 
+function getCommandPaletteEntries() {
+  return [
+    { id: 'compile', title: '编译全文 PDF', subtitle: '⌘↵ · 运行 Tectonic 编译主文件', run: () => compile() },
+    { id: 'snippet', title: '选段极速预览（自动识别公式/表格）', subtitle: '⌘L · 单独编译当前块或选区', run: () => compileSelectedText() },
+    { id: 'sync', title: '正向定位 PDF 到光标行', subtitle: '⌘J · SyncTeX 滚动并高亮', run: () => syncCursorToPdf() },
+    { id: 'snapshots', title: '打开版本快照与逐行对比 (Time Machine)', subtitle: '纯本地快照 · 红绿 Diff · 一键回滚', run: () => openSnapshotModal() },
+    { id: 'quickSnapshot', title: '立即保存当前版本快照', subtitle: '写入 .latex-tools/snapshots/', run: () => createManualSnapshot() },
+    { id: 'export', title: '打包投稿源码 (.zip) / 合并单文件 (.tex)', subtitle: '自动排除临时文件，直投 arXiv / 期刊', run: () => openExportModal() },
+    { id: 'preamble', title: '导言区与常用学术宏包管理', subtitle: '一键启停 booktabs / amsmath / hyperref 等', run: () => openPreambleModal() },
+    { id: 'renameSymbol', title: '全篇同步重命名 \\label 或文献键', subtitle: 'F2 · 跨文件原子替换并自动备份', run: () => triggerRenameAtCursor() },
+    { id: 'themeLight', title: '切换主题：宣纸亮白', subtitle: '清爽高对比纸面', run: () => applyTheme('light') },
+    { id: 'themeSepia', title: '切换主题：羊皮护眼', subtitle: '温和暖黄护眼色调', run: () => applyTheme('sepia') },
+    { id: 'themeDark', title: '切换主题：深夜墨韵暗色', subtitle: '夜间低眩光写作主题', run: () => applyTheme('dark') },
+    { id: 'pdfFilter', title: state.pdfPaperFilter ? '关闭 PDF 深夜/护眼反色底纸' : '开启 PDF 深夜/护眼反色底纸', subtitle: '夜间阅读 PDF 不刺眼', run: () => applyPdfPaperFilter(!state.pdfPaperFilter) },
+    { id: 'pdfSpread', title: '切换 PDF 双页对照 / 连续 / 单页模式', subtitle: '论文定稿排版通览', run: () => $('#togglePdfMode').click() },
+    { id: 'liveMath', title: state.liveMathEnabled ? '关闭实时 KaTeX 公式预览' : '开启实时 KaTeX 公式预览', subtitle: '光标进入公式零延迟渲染', run: () => { $('#liveMathToggle').click(); } },
+    { id: 'stats', title: '查看论文各章节字数与写作进度', subtitle: '目标进度条 · 估算页数', run: () => toggleStatsPopover(true) },
+    { id: 'focus', title: state.focusMode ? '退出专注写作模式' : '进入专注写作模式', subtitle: '⌘⇧\\ · 隐藏左右栏居中纸面', run: () => toggleFocusMode() },
+    { id: 'health', title: '论文体检（断链引用/缺失图片/重复标签）', subtitle: `当前检出 ${state.health?.issueCount || 0} 个问题`, run: () => { if (state.focusMode) toggleFocusMode(false); showTab('references'); state.refFilter = 'health'; renderReferences(); } },
+    { id: 'bib', title: '粘贴 / 抓取 DOI·arXiv / 导入 BibTeX 文献', subtitle: '不离开正文直接写入 .bib 并插入引用', run: () => openQuickBibImport('') },
+    { id: 'editTable', title: '可视化编辑光标处的 LaTeX 表格', subtitle: '读入表格设计器并原地更新', run: () => loadTableFromCursor() },
+    { id: 'alignTable', title: '格式化对齐当前 LaTeX 表格列', subtitle: '自动对齐 & 与换行符', run: () => formatLatexTableAtCursor() },
+    { id: 'search', title: '跨文件搜索与批量替换', subtitle: '⌘⇧F · 支持正则与全量扫描', run: () => openSearch() },
+    { id: 'newFile', title: '新建 .tex / .bib 章节文件', subtitle: '自动创建子目录', run: () => createFile() },
+    { id: 'renameFile', title: '重命名 / 移动当前文件', subtitle: state.activeFile || '需先打开文件', run: () => state.activeFile ? renameProjectFile(state.activeFile) : notify('请先打开文件', 'info') },
+    { id: 'nextErr', title: '跳转到下一处编译报错', subtitle: '⌘⇧E', run: () => goToNextDiagnostic() },
+    { id: 'autoSave', title: state.autoSave ? '关闭自动保存' : '开启自动保存', subtitle: '停顿 1.5s 自动写入磁盘', run: () => { $('#autoSaveToggle').click(); } },
+    { id: 'autoCompile', title: state.autoCompile ? '关闭保存即编译' : '开启保存即编译', subtitle: '保存后自动在后台更新 PDF', run: () => { $('#autoCompileToggle').click(); } },
+    { id: 'autoSync', title: state.autoSyncPdf ? '关闭编译后跟随光标' : '开启编译后跟随光标', subtitle: '编译完成自动定位右侧 PDF', run: () => { $('#autoSyncToggle').click(); } },
+    { id: 'clean', title: '清理编译缓存 (.latex-tools/build)', subtitle: '不影响源码文件', run: () => cleanBuildArtifacts() },
+    { id: 'finder', title: '在 Finder 中打开项目文件夹', subtitle: state.projectRoot || '', run: () => revealInFinder() },
+    { id: 'shortcuts', title: '查看全部快捷键速查表', subtitle: '⌘?', run: () => toggleShortcutsModal(true) }
+  ];
+}
+
 function buildQuickOpenItems(query) {
-  const q = query.trim().toLowerCase();
+  const raw = query.trim();
   const items = [];
+
+  // :123 → jump to line number in active file
+  if (raw.startsWith(':')) {
+    const num = Number(raw.slice(1).trim());
+    if (state.activeFile) {
+      const maxLine = editor.state.doc.lines;
+      const target = Number.isFinite(num) && num >= 1 ? Math.min(num, maxLine) : 1;
+      items.push({
+        kind: 'command',
+        title: `跳转到第 ${target} 行`,
+        subtitle: `${state.activeFile}（共 ${maxLine} 行）`,
+        run: () => jumpToLine(target)
+      });
+    }
+    return items;
+  }
+
+  // > command mode
+  if (raw.startsWith('>')) {
+    const q = raw.slice(1).trim().toLowerCase();
+    for (const cmd of getCommandPaletteEntries()) {
+      if (!q || `${cmd.title} ${cmd.subtitle} ${cmd.id}`.toLowerCase().includes(q)) {
+        items.push({ kind: 'command', title: cmd.title, subtitle: cmd.subtitle, run: cmd.run, score: 0 });
+      }
+    }
+    return items.slice(0, 60);
+  }
+
+  // @ insert citation mode
+  if (raw.startsWith('@')) {
+    const q = raw.slice(1).trim().toLowerCase();
+    const citeCmd = state.citeCommand || 'cite';
+    for (const ref of state.references) {
+      const hay = `${ref.key} ${ref.title || ''} ${ref.author || ''} ${ref.year || ''}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        items.push({
+          kind: 'cite',
+          title: `\\${citeCmd}{${ref.key}}`,
+          subtitle: [ref.title, ref.author, ref.year].filter(Boolean).join(' · ') || ref.file,
+          file: ref.file,
+          line: ref.line || 1,
+          run: shift => shift && ref.file ? openFile(ref.file, ref.line || 1) : insertSnippet(`\\${citeCmd}{${ref.key}}`),
+          score: ref.key.toLowerCase().startsWith(q) ? 0 : 1
+        });
+      }
+    }
+    return items.sort((a, b) => a.score - b.score).slice(0, 60);
+  }
+
+  // # insert / jump label mode
+  if (raw.startsWith('#')) {
+    const q = raw.slice(1).trim().toLowerCase();
+    for (const lb of state.labels) {
+      const hay = `${lb.key} ${lb.context || ''} ${lb.file || ''}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        const cmd = lb.key.startsWith('eq:') ? 'eqref' : 'ref';
+        items.push({
+          kind: 'label',
+          title: `\\${cmd}{${lb.key}}`,
+          subtitle: [lb.context, `${lb.file}:${lb.line || 1}`].filter(Boolean).join(' · '),
+          file: lb.file,
+          line: lb.line || 1,
+          run: shift => shift && lb.file ? openFile(lb.file, lb.line || 1) : insertSnippet(`\\${cmd}{${lb.key}}`),
+          score: lb.key.toLowerCase().startsWith(q) ? 0 : 1
+        });
+      }
+    }
+    return items.sort((a, b) => a.score - b.score).slice(0, 60);
+  }
+
+  const q = raw.toLowerCase();
   for (const file of state.files) {
     const label = file.path.split('/').pop();
     if (!q || file.path.toLowerCase().includes(q)) {
@@ -3376,20 +7605,29 @@ function buildQuickOpenItems(query) {
       });
     }
   }
+  if (q) {
+    for (const cmd of getCommandPaletteEntries()) {
+      if (`${cmd.title} ${cmd.subtitle}`.toLowerCase().includes(q)) {
+        items.push({ kind: 'command', title: cmd.title, subtitle: cmd.subtitle, run: cmd.run, score: 5 });
+      }
+    }
+  }
   return items.sort((a, b) => a.score - b.score).slice(0, 60);
 }
 
-function openQuickSwitcher() {
+function openQuickSwitcher(initialPrefix = '') {
   if (!state.projectRoot) { askProject(); return; }
   if ($('#searchModal').open) $('#searchModal').close();
+  if ($('#shortcutsModal')?.open) $('#shortcutsModal').close();
   const modal = $('#quickOpenModal');
   const input = $('#quickOpenInput');
-  input.value = '';
-  quickOpenItems = buildQuickOpenItems('');
+  input.value = typeof initialPrefix === 'string' ? initialPrefix : '';
+  quickOpenItems = buildQuickOpenItems(input.value);
   quickOpenActive = 0;
   renderQuickOpenResults();
   modal.showModal();
   input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 
 function closeQuickSwitcher() {
@@ -3403,17 +7641,18 @@ function renderQuickOpenResults() {
   if (!quickOpenItems.length) {
     const empty = document.createElement('div');
     empty.className = 'tree-empty';
-    empty.textContent = '没有匹配的文件或章节标题。';
+    empty.textContent = '没有匹配项（试试输入 >命令、@文献、#标签 或 :行号）。';
     box.append(empty);
     return;
   }
+  const badgeText = { heading: '节', image: '图', file: '文', command: '⌘', cite: '@', label: '#' };
   quickOpenItems.forEach((item, index) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'search-item quick-open-item' + (index === quickOpenActive ? ' active' : '');
     const badge = document.createElement('span');
     badge.className = 'quick-kind-badge ' + item.kind;
-    badge.textContent = item.kind === 'heading' ? '节' : item.kind === 'image' ? '图' : '文';
+    badge.textContent = badgeText[item.kind] || '文';
     const main = document.createElement('span');
     main.className = 'quick-open-title';
     main.textContent = item.title;
@@ -3421,15 +7660,19 @@ function renderQuickOpenResults() {
     sub.className = 'quick-open-sub';
     sub.textContent = item.subtitle;
     btn.append(badge, main, sub);
-    btn.addEventListener('click', () => chooseQuickOpenItem(index));
+    btn.addEventListener('click', event => chooseQuickOpenItem(index, event.shiftKey));
     box.append(btn);
   });
 }
 
-async function chooseQuickOpenItem(index) {
+async function chooseQuickOpenItem(index, shiftKey = false) {
   const item = quickOpenItems[index];
   if (!item) return;
   closeQuickSwitcher();
+  if (typeof item.run === 'function') {
+    await item.run(shiftKey);
+    return;
+  }
   if (item.kind === 'image') {
     showTab('insert');
     $('#imageSelect').value = item.file;
@@ -3451,6 +7694,95 @@ async function createFile() {
       notify('文件已创建', 'success');
     } catch (error) { notify(error.message, 'error'); }
   } });
+}
+
+function showFirstPaperForm() {
+  const occupied = state.files.some(file => file.path === 'main.tex');
+  $('#paperFolder').textContent = state.projectRoot.split('/').filter(Boolean).pop() || state.projectRoot;
+  $('#paperFolder').title = state.projectRoot;
+  $('#paperError').hidden = !occupied;
+  $('#paperError').textContent = occupied ? '这里已有 main.tex。请更换文件夹，为新论文单独保存一份。' : '';
+  $('#generateFirstPaper').disabled = occupied;
+  if (!$('#firstPaperDialog').open) $('#firstPaperDialog').showModal();
+  (occupied ? $('#changePaperFolder') : $('#paperTitle')).focus();
+}
+
+function chooseFirstPaperFolder() {
+  const select = async (folder, native = false) => {
+    const form = $('#firstPaperForm');
+    form.inert = true;
+    let opened;
+    try { opened = await openProject(folder, native); }
+    finally { form.inert = false; }
+    if (opened && opened === state.projectRoot) showFirstPaperForm();
+  };
+  showModal({
+    title: '选择论文的保存位置',
+    description: '用系统窗口选择一个文件夹，也可以在窗口中新建文件夹。',
+    placeholder: '或粘贴文件夹的完整路径', submit: '使用此文件夹', choose: true,
+    action: folder => select(folder), pickFolder: () => select(null, true)
+  });
+  $('#modalRecentWrap').hidden = true;
+  $('#chooseFolder').focus();
+}
+
+function startFirstPaper() {
+  if (state.compiling) { notify('请等当前编译结束后再新建论文。', 'info'); return; }
+  if (state.projectRoot && !state.rootFile) showFirstPaperForm();
+  else chooseFirstPaperFolder();
+}
+
+async function generateFirstPaper(event) {
+  event.preventDefault();
+  const button = $('#generateFirstPaper');
+  if (button.disabled) return;
+  const projectRoot = state.projectRoot;
+  const title = $('#paperTitle').value.trim();
+  const paragraph = $('#paperBody').value.trim();
+  if (!title || !paragraph) {
+    $('#paperError').textContent = !title ? '请填写论文题目。' : '请写下第一段正文。';
+    $('#paperError').hidden = false;
+    (!title ? $('#paperTitle') : $('#paperBody')).focus();
+    return;
+  }
+  const dialog = $('#firstPaperDialog');
+  dialog.setAttribute('aria-busy', 'true');
+  for (const field of dialog.querySelectorAll('input, textarea')) field.readOnly = true;
+  button.disabled = true;
+  button.textContent = '正在创建论文…';
+  $('#cancelFirstPaper').disabled = $('#changePaperFolder').disabled = true;
+  $('#paperError').hidden = true;
+  try {
+    const result = await send('/api/template', 'POST', {
+      kind: 'first-paper', projectRoot, title, author: $('#paperAuthor').value, paragraph
+    });
+    dialog.close();
+    $('#firstPaperForm').reset();
+    if (state.projectRoot !== projectRoot) return;
+    state.files = result.files;
+    state.rootFile = result.main;
+    state.templatesExpanded = false;
+    renderAll();
+    await openFile(result.main);
+    if (state.projectRoot !== projectRoot || state.activeFile !== result.main) return;
+    const doc = editor.state.doc;
+    const bodyEnd = doc.toString().lastIndexOf('\n\\end{document}');
+    if (bodyEnd >= 0) editor.dispatch({ selection: { anchor: bodyEnd }, scrollIntoView: true });
+    editor.focus();
+    scheduleReferences(100);
+    showTab('preview');
+    await compile();
+  } catch (error) {
+    if (!dialog.open) { notify(error.message, 'error'); return; }
+    $('#paperError').textContent = error.message;
+    $('#paperError').hidden = false;
+  } finally {
+    dialog.removeAttribute('aria-busy');
+    for (const field of dialog.querySelectorAll('input, textarea')) field.readOnly = false;
+    button.disabled = false;
+    button.textContent = '生成论文并预览';
+    $('#cancelFirstPaper').disabled = $('#changePaperFolder').disabled = false;
+  }
 }
 
 async function createTemplate(kind) {
@@ -3485,25 +7817,56 @@ function setRootFile(newRoot) {
   renderTree();
   renderFileStatus();
   renderResult();
+  if (state.rootFile) void restoreExistingPdf(projectVersion, state.rootFile);
   scheduleReferences(100);
-  $('#compileButton').disabled = !state.rootFile;
+  $('#compileButton').disabled = state.compiling || !state.rootFile;
 }
 
 $('#modal').addEventListener('close', () => { if ($('#modal').returnValue === 'submit' && modalAction) modalAction($('#modalInput').value); });
-$('#chooseFolder').addEventListener('click', () => { $('#modal').close('cancel'); openProject(null, true); });
+$('#modalInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    $('#modal').close('submit');
+  }
+});
+$('#chooseFolder').addEventListener('click', () => { $('#modal').close('cancel'); modalFolderAction?.(); });
 $('#toggleSidebar').addEventListener('click', toggleSidebar);
 $('#openProjectTop').addEventListener('click', askProject);
 $('#headerProjectTrigger').addEventListener('click', askProject);
+$('#startFirstPaper').addEventListener('click', startFirstPaper);
+$('#sidebarFirstPaper').addEventListener('click', startFirstPaper);
+$('#firstPaperForm').addEventListener('submit', generateFirstPaper);
+$('#firstPaperDialog').addEventListener('cancel', event => {
+  if ($('#firstPaperDialog').hasAttribute('aria-busy') || $('#firstPaperForm').inert) event.preventDefault();
+});
+$('#cancelFirstPaper').addEventListener('click', () => $('#firstPaperDialog').close());
+$('#changePaperFolder').addEventListener('click', chooseFirstPaperFolder);
 $('#emptyOpen').addEventListener('click', askProject);
 $('#topbarMore').addEventListener('click', event => { event.stopPropagation(); toggleHeaderMenu(); });
 // 菜单里点按钮就收起（复选框是连续操作，点完保持展开）
 $('#topbarOverflow').addEventListener('click', event => { if (event.target.closest('button')) toggleHeaderMenu(false); });
 document.addEventListener('pointerdown', event => {
   const actions = $('.header-actions');
-  if (!actions?.classList.contains('menu-open') || event.target.closest('.header-actions')) return;
-  toggleHeaderMenu(false);
+  if (actions?.classList.contains('menu-open') && !event.target.closest('.header-actions')) {
+    toggleHeaderMenu(false);
+  }
+  const ctx = $('#fileContextMenu');
+  if (ctx && !ctx.hidden && !event.target.closest('#fileContextMenu') && !event.target.closest('[data-file-menu]')) {
+    closeFileContextMenu();
+  }
 });
-window.addEventListener('keydown', event => { if (event.key === 'Escape') toggleHeaderMenu(false); });
+window.addEventListener('keydown', event => { if (event.key === 'Escape') { toggleHeaderMenu(false); closeFileContextMenu(); closeStudioMenu(); toggleStatsPopover(false); hideSelectionToolbar(); } });
+$('#convertPastedTableBtn').addEventListener('click', convertPendingPastedTable);
+$('#openPastedTableDesignerBtn').addEventListener('click', () => {
+  const offer = pendingPastedTable;
+  hidePastedTableOffer();
+  if (!offer) return;
+  applyParsedTable(offer.parsed);
+  if (state.focusMode) toggleFocusMode(false);
+  showTab('insert');
+});
+$('#dismissPastedTableBtn').addEventListener('click', hidePastedTableOffer);
+$('#commandPaletteBtn').addEventListener('click', () => openQuickSwitcher('>'));
 $('#saveButton').addEventListener('click', async () => {
   const ok = await saveFile();
   if (ok && state.autoCompile && !state.compiling) compile({ silentSuccess: true });
@@ -3518,6 +7881,19 @@ $('#compileButton').addEventListener('click', () => compile());
 $('#cancelCompileButton').addEventListener('click', cancelCurrentCompile);
 $('#syncToPdfBtn').addEventListener('click', () => syncCursorToPdf());
 $('#snippetCompileBtn').addEventListener('click', () => compileSelectedText());
+$('#focusModeBtn').addEventListener('click', () => toggleFocusMode());
+$('#shortcutsHelpBtn').addEventListener('click', () => toggleShortcutsModal());
+$('#shortcutsClose').addEventListener('click', () => toggleShortcutsModal(false));
+$('#shortcutsModal').addEventListener('click', event => { if (event.target === $('#shortcutsModal')) toggleShortcutsModal(false); });
+$('#shortcutsModal').addEventListener('cancel', event => { event.preventDefault(); toggleShortcutsModal(false); });
+$('#toggleTemplatesBtn').addEventListener('click', () => {
+  state.templatesExpanded = !state.templatesExpanded;
+  syncTemplatesSection();
+});
+$('#outlineFilterInput').addEventListener('input', event => {
+  state.outlineFilter = event.target.value;
+  renderOutline();
+});
 $('#snippetBackToLine').addEventListener('click', () => {
   const meta = state.result?.snippetMeta;
   if (meta?.editorFile) openFile(meta.editorFile, meta.fromLine || 1);
@@ -3589,7 +7965,7 @@ $('#quickOpenInput').addEventListener('keydown', event => {
     }
   } else if (event.key === 'Enter') {
     event.preventDefault();
-    if (quickOpenItems.length) chooseQuickOpenItem(quickOpenActive);
+    if (quickOpenItems.length) chooseQuickOpenItem(quickOpenActive, event.shiftKey);
   }
 });
 $('#searchProjectBtn').addEventListener('click', openSearch);
@@ -3613,19 +7989,65 @@ const toggleSearchFlag = (id, key) => $(id).addEventListener('click', () => {
 });
 toggleSearchFlag('#searchCase', 'searchCaseSensitive');
 toggleSearchFlag('#searchRegex', 'searchRegex');
+toggleSearchFlag('#searchAllFiles', 'searchAllFiles');
+$('#searchReplaceToggle').addEventListener('click', () => {
+  const row = $('#searchReplaceRow');
+  const open = row.hidden;
+  row.hidden = !open;
+  $('#searchReplaceToggle').classList.toggle('active', open);
+  if (open) $('#searchReplaceInput').focus();
+});
+$('#searchReplaceAllBtn').addEventListener('click', replaceAcrossFiles);
+$('#searchReplaceInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    replaceAcrossFiles();
+  }
+});
+$('#searchExpandAllBtn').addEventListener('click', () => {
+  state.searchAllFiles = true;
+  $('#searchAllFiles').classList.add('active');
+  runSearch();
+});
 
-// Global shortcuts so ⌘S never triggers browser "Save Page As" and ⌘↵ / ⌘P / ⌘J / ⌘\ work from any panel
+// Global shortcuts so ⌘S never triggers browser "Save Page As" and ⌘↵ / ⌘P / ⌘K / ⌘J / ⌘\ work from any panel
 window.addEventListener('keydown', event => {
+  if (event.key === 'Meta' || event.key === 'Control') $('#editor')?.classList.add('cmd-hover');
   const mod = event.metaKey || event.ctrlKey;
-  if (!mod) return;
+  if (!mod || $('#firstPaperDialog').open) return;
+  if (event.shiftKey && !event.altKey && event.code === 'Slash') {
+    event.preventDefault();
+    toggleShortcutsModal();
+    return;
+  }
   if (event.shiftKey && event.code === 'KeyF') {
     event.preventDefault();
     if ($('#searchModal').open) closeSearch(); else openSearch();
     return;
   }
+  if (!event.shiftKey && !event.altKey && event.code === 'KeyF' && event.target?.closest?.('#previewPane')) {
+    event.preventDefault();
+    togglePdfSearch(true);
+    return;
+  }
   if (!event.shiftKey && !event.altKey && event.code === 'KeyP') {
     event.preventDefault();
-    if ($('#quickOpenModal').open) closeQuickSwitcher(); else openQuickSwitcher();
+    if ($('#quickOpenModal').open) closeQuickSwitcher(); else openQuickSwitcher('');
+    return;
+  }
+  if (!event.shiftKey && !event.altKey && event.code === 'KeyK') {
+    event.preventDefault();
+    if ($('#quickOpenModal').open) closeQuickSwitcher(); else openQuickSwitcher('>');
+    return;
+  }
+  if (!event.shiftKey && event.altKey && event.code === 'ArrowLeft') {
+    event.preventDefault();
+    cycleOpenTab(-1);
+    return;
+  }
+  if (!event.shiftKey && event.altKey && event.code === 'ArrowRight') {
+    event.preventDefault();
+    cycleOpenTab(1);
     return;
   }
   if (!event.shiftKey && !event.altKey && event.code === 'KeyS') {
@@ -3635,7 +8057,7 @@ window.addEventListener('keydown', event => {
     });
     return;
   }
-  if ($('#modal').open || $('#searchModal').open || $('#quickOpenModal').open) return;
+  if ($('#modal').open || $('#searchModal').open || $('#quickOpenModal').open || $('#shortcutsModal')?.open) return;
   if (!event.shiftKey && event.key === 'Enter') {
     if (event.target === $('#equationInput')) {
       event.preventDefault();
@@ -3648,7 +8070,10 @@ window.addEventListener('keydown', event => {
       return;
     }
   }
-  if (!event.shiftKey && !event.altKey && event.code === 'Backslash') {
+  if (event.shiftKey && !event.altKey && event.code === 'Backslash') {
+    event.preventDefault();
+    toggleFocusMode();
+  } else if (!event.shiftKey && !event.altKey && event.code === 'Backslash') {
     event.preventDefault();
     toggleSidebar();
   } else if (!event.shiftKey && !event.altKey && event.code === 'KeyJ' && !isTypingContext(event.target)) {
@@ -3659,18 +8084,37 @@ window.addEventListener('keydown', event => {
     goToNextDiagnostic();
   }
 });
+window.addEventListener('keyup', event => {
+  if (!event.metaKey && !event.ctrlKey) $('#editor')?.classList.remove('cmd-hover');
+});
+window.addEventListener('blur', () => { $('#editor')?.classList.remove('cmd-hover'); });
 
 $('#autoSaveToggle').addEventListener('change', event => {
   state.autoSave = event.target.checked;
+  clearTimeout(autoSaveTimer);
   try { localStorage.setItem('yantai:autoSave', state.autoSave ? '1' : '0'); } catch {}
   renderFileStatus();
-  if (state.autoSave && state.dirty) saveFile({ silent: true });
+  if (state.autoSave && state.dirty && !state.compiling) saveFile({ silent: true });
   notify(state.autoSave ? '已开启自动保存' : '已关闭自动保存');
 });
 $('#autoCompileToggle').addEventListener('change', event => {
   state.autoCompile = event.target.checked;
   try { localStorage.setItem('yantai:autoCompile', state.autoCompile ? '1' : '0'); } catch {}
   notify(state.autoCompile ? '已开启保存即编译' : '已关闭保存即编译');
+});
+$('#autoSyncToggle').addEventListener('change', event => {
+  state.autoSyncPdf = event.target.checked;
+  try { localStorage.setItem('yantai:autoSyncPdf', state.autoSyncPdf ? '1' : '0'); } catch {}
+  notify(state.autoSyncPdf ? '已开启编译后自动跟随光标定位 PDF' : '已关闭编译后自动跟随');
+});
+$('#citeCmdSelect').addEventListener('change', event => {
+  state.citeCommand = event.target.value || 'cite';
+  try { localStorage.setItem('yantai:citeCmd', state.citeCommand); } catch {}
+  renderReferences();
+  notify(`默认引用命令已设为 \\${state.citeCommand}{...}`);
+});
+$('#tableAutoEscape').addEventListener('change', event => {
+  state.tableAutoEscape = event.target.checked;
 });
 document.querySelectorAll('[data-side]').forEach(btn => btn.addEventListener('click', () => setSidebarMode(btn.dataset.side)));
 document.querySelectorAll('[data-outline-scope]').forEach(btn => {
@@ -3681,6 +8125,13 @@ document.querySelectorAll('[data-outline-scope]').forEach(btn => {
   });
 });
 $('#fileTree').addEventListener('click', event => {
+  const menuBtn = event.target.closest('[data-file-menu]');
+  if (menuBtn) {
+    event.stopPropagation();
+    const rect = menuBtn.getBoundingClientRect();
+    openFileContextMenu(menuBtn.dataset.fileMenu, rect.right + 4, rect.bottom + 2);
+    return;
+  }
   const folderBtn = event.target.closest('[data-folder]');
   if (folderBtn) {
     const folder = folderBtn.dataset.folder;
@@ -3710,6 +8161,13 @@ $('#fileTree').addEventListener('click', event => {
     notify(`已选中图片 ${item.path}`);
   }
 });
+$('#fileTree').addEventListener('contextmenu', event => {
+  const row = event.target.closest('.tree-file-row');
+  if (!row?.dataset.path) return;
+  event.preventDefault();
+  openFileContextMenu(row.dataset.path, event.clientX, event.clientY);
+});
+$('#fileTree').addEventListener('scroll', closeFileContextMenu, { passive: true });
 $('#rootFile').addEventListener('change', event => {
   setRootFile(event.target.value || null);
 });
@@ -3734,9 +8192,143 @@ $('#mathPalette').addEventListener('click', event => {
   const brace = tex.indexOf('{');
   const cursor = start + (brace >= 0 ? brace + 1 : tex.length);
   input.setSelectionRange(cursor, cursor);
+  scheduleFormulaLivePreview();
 });
+$('#equationInput').addEventListener('input', scheduleFormulaLivePreview);
+$('#equationMode').addEventListener('change', scheduleFormulaLivePreview);
 $('#insertEquation').addEventListener('click', insertEquation);
 $('#insertMathDirect').addEventListener('click', insertMathContentDirect);
+$('#previewMathBtn').addEventListener('click', previewMathEquation);
+$('#fixAllDiagsBtn').addEventListener('click', applyAllDiagnosticQuickFixes);
+$('#liveMathSnippetBtn').addEventListener('click', () => compileSelectedText());
+$('#liveMathCloseBtn').addEventListener('click', () => {
+  liveMathDismissedAtLine = editor.state.doc.lineAt(editor.state.selection.main.head).number;
+  $('#liveMathBar').hidden = true;
+});
+$('#selectionToolbar').addEventListener('mousedown', e => e.preventDefault());
+$('#selectionToolbar').addEventListener('click', event => {
+  const btn = event.target.closest('[data-sel-act]');
+  if (!btn) return;
+  const act = btn.dataset.selAct;
+  hideSelectionToolbar();
+  if (act === 'bold' || act === 'italic' || act === 'inlineMath') quickSnippet(act);
+  else if (act === 'comment') toggleCommentKeepingSelection();
+  else if (act === 'snippet') compileSelectedText();
+});
+$('#wordCount').addEventListener('click', event => {
+  event.stopPropagation();
+  toggleStatsPopover();
+});
+$('#studioMenuBtn').addEventListener('click', event => {
+  event.stopPropagation();
+  toggleStudioMenu();
+});
+$('#menuSnapshots').addEventListener('click', openSnapshotModal);
+$('#menuExport').addEventListener('click', openExportModal);
+$('#menuPreamble').addEventListener('click', openPreambleModal);
+$('#menuRenameSymbol').addEventListener('click', triggerRenameAtCursor);
+$('#themePills').addEventListener('click', event => {
+  const btn = event.target.closest('[data-theme-choice]');
+  if (!btn) return;
+  applyTheme(btn.dataset.themeChoice);
+});
+$('#liveMathToggle').addEventListener('change', event => {
+  state.liveMathEnabled = event.target.checked;
+  try { localStorage.setItem('yantai:liveMath', state.liveMathEnabled ? '1' : '0'); } catch {}
+  liveMathDismissedAtLine = -1;
+  liveMathLastSignature = '';
+  updateLiveMathPreview();
+});
+$('#pdfPaperFilterToggle').addEventListener('change', event => {
+  applyPdfPaperFilter(event.target.checked);
+});
+$('#autoSnapshotToggle').addEventListener('change', event => {
+  state.autoSnapshotOnCompile = event.target.checked;
+  try { localStorage.setItem('yantai:autoSnapshot', state.autoSnapshotOnCompile ? '1' : '0'); } catch {}
+});
+// Snapshot Modal wiring
+$('#snapshotClose').addEventListener('click', () => $('#snapshotModal').close());
+$('#snapshotModal').addEventListener('click', event => { if (event.target === $('#snapshotModal')) $('#snapshotModal').close(); });
+$('#createSnapshotBtn').addEventListener('click', createManualSnapshot);
+$('#snapshotLabelInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); createManualSnapshot(); }
+});
+$('#restoreSingleFileBtn').addEventListener('click', () => restoreFromSnapshot({ singleFile: true }));
+$('#restoreWholeSnapBtn').addEventListener('click', () => restoreFromSnapshot({ singleFile: false }));
+// Rename Symbol Modal wiring
+$('#renameSymbolClose').addEventListener('click', () => $('#renameSymbolModal').close());
+$('#renameSymbolCancel').addEventListener('click', () => $('#renameSymbolModal').close());
+$('#renameSymbolModal').addEventListener('click', event => { if (event.target === $('#renameSymbolModal')) $('#renameSymbolModal').close(); });
+const scheduleRenamePreview = () => { clearTimeout(renamePreviewTimer); renamePreviewTimer = setTimeout(previewSymbolRename, 180); };
+$('#renameSymbolKind').addEventListener('change', scheduleRenamePreview);
+$('#renameSymbolFrom').addEventListener('input', scheduleRenamePreview);
+$('#renameSymbolTo').addEventListener('input', scheduleRenamePreview);
+$('#renameSymbolTo').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing && !$('#renameSymbolApply').disabled) {
+    event.preventDefault();
+    applySymbolRename();
+  }
+});
+$('#renameSymbolApply').addEventListener('click', applySymbolRename);
+// Preamble Modal wiring
+$('#preambleClose').addEventListener('click', () => $('#preambleModal').close());
+$('#preambleModal').addEventListener('click', event => { if (event.target === $('#preambleModal')) $('#preambleModal').close(); });
+// Export Modal wiring
+$('#exportClose').addEventListener('click', () => $('#exportModal').close());
+$('#exportModal').addEventListener('click', event => { if (event.target === $('#exportModal')) $('#exportModal').close(); });
+$('#downloadZipBundleBtn').addEventListener('click', downloadZipBundle);
+$('#generateFlattenBtn').addEventListener('click', runFlattenPreview);
+$('#copyFlattenedBtn').addEventListener('click', async () => {
+  if (!lastFlattenedTex) return;
+  try { await navigator.clipboard.writeText(lastFlattenedTex); notify('已复制合并后的单文件 LaTeX', 'success'); }
+  catch { notify('复制失败，请手动全选下方文本框复制', 'error'); }
+});
+$('#downloadFlattenedBtn').addEventListener('click', () => {
+  if (!lastFlattenedTex) return;
+  const base = (state.rootFile || 'main.tex').split('/').pop().replace(/\.tex$/i, '');
+  const blob = new Blob([lastFlattenedTex], { type: 'application/x-tex;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${base}-flattened.tex`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  notify(`已下载 ${base}-flattened.tex`, 'success');
+});
+// DOI / arXiv BibTeX fetch button
+$('#bibFetchBtn').addEventListener('click', fetchBibtexFromInput);
+$('#bibFetchInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); fetchBibtexFromInput(); }
+});
+// Close popovers/menus on outside click
+document.addEventListener('click', event => {
+  if (!event.target.closest?.('.studio-menu-anchor')) closeStudioMenu();
+  if (!event.target.closest?.('#statsPopover') && !event.target.closest?.('#wordCount')) toggleStatsPopover(false);
+});
+$('#loadCursorTableBtn').addEventListener('click', loadTableFromCursor);
+$('#formatTableBtn').addEventListener('click', formatLatexTableAtCursor);
+$('#cancelTableEditBtn').addEventListener('click', () => {
+  state.editingTableRange = null;
+  updateTableEditBanner();
+  notify('已退出原表格编辑模式');
+});
+$('#toggleBibImportBtn').addEventListener('click', () => {
+  const box = $('#bibImportBox');
+  box.hidden = !box.hidden;
+  if (!box.hidden) {
+    if (bibImportTab === 'paste') $('#bibImportRaw').focus();
+    else if (bibImportTab === 'fetch') $('#bibFetchInput').focus();
+    else $('#bibFormTitle').focus();
+  }
+});
+document.querySelectorAll('[data-bib-import-tab]').forEach(btn => {
+  btn.addEventListener('click', () => setBibImportTab(btn.dataset.bibImportTab));
+});
+$('#bibImportSaveInsertBtn').addEventListener('click', () => submitBibImport({ alsoInsert: true }));
+$('#bibImportSaveOnlyBtn').addEventListener('click', () => submitBibImport({ alsoInsert: false }));
+$('#bibImportCancelBtn').addEventListener('click', () => { $('#bibImportBox').hidden = true; });
 $('#pasteTableBtn').addEventListener('click', async () => {
   try {
     const text = await navigator.clipboard.readText();
@@ -3763,6 +8355,30 @@ $('#refreshReferences').addEventListener('click', () => loadReferences());
 $('#referenceSearch').addEventListener('input', event => {
   state.refQuery = event.target.value;
   renderReferences();
+});
+document.querySelectorAll('[data-ref-filter]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.refFilter = btn.dataset.refFilter || 'all';
+    renderReferences();
+  });
+});
+$('#pdfSearchToggle').addEventListener('click', () => togglePdfSearch());
+$('#pdfSearchClose').addEventListener('click', () => togglePdfSearch(false));
+$('#pdfSearchPrev').addEventListener('click', () => stepPdfSearch(-1));
+$('#pdfSearchNext').addEventListener('click', () => stepPdfSearch(1));
+$('#pdfSearchInput').addEventListener('input', () => {
+  clearTimeout(pdfSearchTimer);
+  pdfSearchTimer = setTimeout(() => runPdfSearch({ jumpToFirst: true }), 140);
+});
+$('#pdfSearchInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    stepPdfSearch(event.shiftKey ? -1 : 1);
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    togglePdfSearch(false);
+  }
 });
 $('#previousPage').addEventListener('click', () => goToPdfPage(pdfPage - 1));
 $('#nextPage').addEventListener('click', () => goToPdfPage(pdfPage + 1));
@@ -3791,7 +8407,11 @@ $('#zoomIn').addEventListener('click', () => {
   renderPdfView(pdfGeneration, { preserveScroll: true });
 });
 $('#togglePdfMode').addEventListener('click', () => {
-  state.pdfScrollMode = state.pdfScrollMode === 'continuous' ? 'single' : 'continuous';
+  state.pdfScrollMode = state.pdfScrollMode === 'continuous'
+    ? 'spread'
+    : state.pdfScrollMode === 'spread'
+      ? 'single'
+      : 'continuous';
   try { localStorage.setItem('yantai:pdfMode', state.pdfScrollMode); } catch {}
   renderPdfView(pdfGeneration, { preserveScroll: false });
 });
@@ -3899,7 +8519,11 @@ window.addEventListener('resize', () => {
 
 // Re-check the disk file when returning to this tab (e.g. after editing in VS Code / Finder)
 window.addEventListener('focus', () => { checkExternalChange(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkExternalChange(); });
+window.addEventListener('pagehide', rememberWritingPosition);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) rememberWritingPosition();
+  else checkExternalChange();
+});
 
 // 任何冒泡到 window 的异常都不该静默：至少提示一句
 window.addEventListener('error', windowErrorHandlers.error);

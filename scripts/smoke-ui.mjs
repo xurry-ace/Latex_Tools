@@ -223,6 +223,7 @@ async function main() {
     // 打字延迟用的大缓冲区：放在项目根（子目录默认折叠点不到），不被 \input，也不参与编译
     const bigFixture = `${'这一百来字的中文段落专门用来把文件撑大，好让编辑器的重算成本可以被量出来。'.repeat(6)}\n`.repeat(300);
     await fs.writeFile(path.join(project, 'scratch-big.tex'), bigFixture);
+    await fs.writeFile(path.join(project, 'conflict-check.tex'), '初始磁盘第一版\n');
     // 体积以「脚本写进去多少」为准：CodeMirror 只渲染视口内的行，DOM 里数出来的字符数远小于全文
     const bigFixtureBytes = Buffer.byteLength(bigFixture);
     const mainClean = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
@@ -348,12 +349,62 @@ async function main() {
     const canvasLimit = Number(source.match(/const PDF_MAX_LIVE_CANVASES = (\d+)/)?.[1] || 0);
     check('读到 PDF 画布上限常量', canvasLimit > 0, `PDF_MAX_LIVE_CANVASES=${canvasLimit}`);
 
+    step('从普通文字生成第一篇论文');
+    const firstFolder = path.join(root, 'first-paper');
+    await fs.mkdir(firstFolder);
+    const hasFirstPaper = await probe(`document.querySelector('#startFirstPaper')`, 800);
+    check('首页提供写第一篇论文入口', hasFirstPaper);
+    if (!hasFirstPaper) return finish(1);
+    await click('#startFirstPaper');
+    await js(`document.querySelector('#modalInput').value = ${JSON.stringify(firstFolder)}; document.querySelector('#modal').close('submit')`);
+    check('选好文件夹后出现论文表单', await probe(`document.querySelector('#firstPaperDialog').open`));
+    await js(`document.querySelector('#firstPaperForm').requestSubmit()`);
+    check('缺少题目时保留表单且不会创建文件', await js(`document.querySelector('#firstPaperDialog').open && !document.querySelector('#paperTitle').validity.valid`)
+      && (await fs.readdir(firstFolder)).length === 0);
+    await js(`document.querySelector('#paperTitle').value = '校园步行观察'`);
+    await click('#changePaperFolder');
+    await js(`document.querySelector('#modal').close('cancel')`);
+    check('取消更换文件夹可继续填写原稿', await js(`document.querySelector('#firstPaperDialog').open && document.querySelector('#paperTitle').value === '校园步行观察'`));
+    await js(`document.querySelector('#paperTitle').value = '校园步行观察';
+      document.querySelector('#paperAuthor').value = '林同学';
+      document.querySelector('#paperBody').value = '记录 A & B 两条路线，步行时间相差 20%。';
+      document.querySelector('#firstPaperForm').requestSubmit()`);
+    check('填写普通文字后自动生成可见的 PDF', await probe(`document.querySelector('#pdfStage canvas')`, 90000));
+    await click('#pdfSearchToggle');
+    await js(`const field = document.querySelector('#pdfSearchInput'); field.value = '20%'; field.dispatchEvent(new Event('input', { bubbles: true }))`);
+    check('生成的 PDF 包含用户实际填写的百分数', await probe(`document.querySelector('#pdfStage .pdf-search-highlight')`, 8000));
+    await click('#pdfSearchClose');
+    await js(`document.querySelector('.cm-content').focus()`);
+    const firstSource = await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8');
+    check('题目、作者和带百分号的正文已写入论文', firstSource.includes('校园步行观察') && firstSource.includes('林同学') && firstSource.includes('20\\%'));
+    await send('Input.insertText', { text: '接着记录第二次观察。' });
+    await click('#saveButton');
+    await probe(`document.querySelector('#saveButton').disabled`);
+    const continued = await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8');
+    check('生成后可直接在第一段末尾续写', continued.includes('20\\%。接着记录第二次观察。'));
+    // Keep the first project's real response in flight while opening another main.tex.
+    await js(`(() => {
+      const original = window.fetch;
+      window.fetch = async (...args) => {
+        if (args[0] !== '/api/compile') return original(...args);
+        window.fetch = original;
+        const response = await original(...args);
+        await new Promise(resolve => { window.finishFirstPaperCompile = resolve; });
+        return response;
+      };
+    })()`);
+    await click('#compileButton');
+    await probe(`typeof window.finishFirstPaperCompile === 'function'`, 60000);
     step('打开项目');
-    await click('#emptyOpen');
+    await click('#openProjectTop');
     await js(`(function(){ var input = document.querySelector('#modalInput'); input.value = ${JSON.stringify(project)}; document.querySelector('#modal').close('submit'); return true; })()`);
-    check('打开临时项目（文件树渲染）', await probe(`document.querySelectorAll('.tree-file-row').length > 0`, 20000));
+    check('打开临时项目（文件树渲染）', await probe(`document.querySelector('#projectPath').textContent.endsWith('/project') && document.querySelector('.tree-file[data-path="scratch-big.tex"]')`, 20000));
     check('自动打开 main.tex', await probe(`document.querySelector('#fileTab') && document.querySelector('#fileTab').textContent.includes('main.tex')`, 15000));
 
+    await js(`window.finishFirstPaperCompile()`);
+    await probe(`document.querySelector('#cancelCompileButton').hidden`);
+    check('上个项目的编译结果不会替换当前项目的预览', await text('#previewCaption') === '尚未编译'
+      && await js(`document.querySelector('#previewControls').hidden`));
     step('全文编译与取消按钮');
     await click('#compileButton');
     const busy = await probe(`(function(){ var c = document.querySelector('#cancelCompileButton'); var b = document.querySelector('#compileButton'); return c && !c.hidden && !c.disabled && b.disabled; })()`, 4000);
@@ -510,6 +561,37 @@ async function main() {
       check('大文件打字后字数条 <600ms 更新', observed < 600, `${bigFixtureBytes} 字节的文件，字数条 ${Math.round(observed)}ms 更新`);
     }
 
+    step('选择文字与编译期间续写');
+    await sleep(300);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 8 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+    check('只改变选区也显示所选字数', await probe(`document.querySelector('#wordCount').textContent.includes('选中 1 字')`, 800));
+    await click('#autoSaveToggle');
+    await probe(`document.querySelector('#saveButton').disabled`);
+    // Hold the real compiler response so the autosave debounce expires during a compile,
+    // independently of how quickly Tectonic runs on this machine.
+    await js(`(() => {
+      const fetchNormally = window.fetch;
+      const hold = new Promise(resolve => { window.releaseCompileResponse = resolve; });
+      window.fetch = async (...args) => {
+        if (args[0] !== '/api/compile') return fetchNormally(...args);
+        window.fetch = fetchNormally;
+        const response = await fetchNormally(...args);
+        await hold;
+        return response;
+      };
+    })()`);
+    await click('#compileButton');
+    await js(`document.querySelector('.cm-content').focus()`);
+    await send('Input.insertText', { text: '编译期间续写的段落' });
+    await sleep(1800);
+    await js(`window.releaseCompileResponse()`);
+    await probe(`document.querySelector('#cancelCompileButton').hidden`, 30000);
+    const savedAfterCompile = await probe(`document.querySelector('#saveButton').disabled`, 4000);
+    const savedText = await fs.readFile(path.join(project, 'scratch-big.tex'), 'utf8');
+    check('编译期间输入的文字自动保存到磁盘', savedAfterCompile && savedText.includes('编译期间续写的段落'));
+    await click('#autoSaveToggle');
+
     step('搜索没扫完不能谎报成「没有找到」');
     await js(`(function(){ document.querySelector('#searchProjectBtn').click(); return true; })()`);
     const typeSearch = query => js(`(function(){ var i = document.querySelector('#searchInput'); i.value = ${JSON.stringify(query)}; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
@@ -530,9 +612,19 @@ async function main() {
     await typeSearch('zzz这个短语项目里一定不存在zzz ');
     await probe(`!/正在搜索/.test(document.querySelector('#searchMeta').textContent)`, 30000);
     const cappedView = await searchView();
-    check('文件数超限的零结果不说「没有找到匹配内容」',
-      !/没有找到匹配内容/.test(cappedView.meta) && /只扫完|没有扫完|没扫完/.test(cappedView.meta) && /关键词/.test(cappedView.hint),
-      `「${cappedView.meta} ${cappedView.hint}」`);
+    const expandVisible = await js(`!document.querySelector('#searchExpandAllBtn').hidden`);
+    check('文件数超限的零结果不说「没有找到匹配内容」并给出全量扫描入口',
+      !/没有找到匹配内容/.test(cappedView.meta) && /只扫完|没有扫完|没扫完/.test(cappedView.meta) && /关键词/.test(cappedView.hint) && expandVisible,
+      `「${cappedView.meta} ${cappedView.hint}」 expandBtn=${expandVisible}`);
+    await click('#searchExpandAllBtn');
+    await probe(`!/正在搜索/.test(document.querySelector('#searchMeta').textContent)`, 30000);
+    const expandedView = await searchView();
+    check('点击全量扫描后扫完全部文件并如实给出零结果',
+      /没有找到匹配内容/.test(expandedView.meta) && !expandedView.hint && (await js(`document.querySelector('#searchExpandAllBtn').hidden`)),
+      `「${expandedView.meta}」`);
+    // 恢复默认 200 文件档位，继续验证下面的正则超时分支
+    await click('#searchAllFiles');
+    await probe(`!/正在搜索/.test(document.querySelector('#searchMeta').textContent)`, 30000);
     // ③ 正则烧满 worker 的 1.5 秒预算 → timedOut:true。文件名要排在 bulk/ 之前：
     // 服务端默认只扫前 200 个文件，排在后面的话这个夹具根本扫不到
     await fs.writeFile(path.join(project, 'a-evil.tex'), `prefix ${'a'.repeat(45)}b suffix\n`);
@@ -545,6 +637,262 @@ async function main() {
       !/没有找到匹配内容/.test(timeoutView.meta) && /超时|没有扫完/.test(timeoutView.meta) && /关键词/.test(timeoutView.hint),
       `「${timeoutView.meta} ${timeoutView.hint}」`);
     await js(`(function(){ var d = document.querySelector('#searchModal'); if (d.open) d.close(); return true; })()`);
+
+    step('脏缓冲区外部冲突横幅三分支');
+    // 临时关闭自动保存，使缓冲区保持未保存脏状态
+    await js(`(function(){ var cb = document.querySelector('#autoSaveToggle'); if (cb && cb.checked) cb.click(); return true; })()`);
+    await js(`(function(){ var row = Array.from(document.querySelectorAll('.tree-file')).find(r => r.dataset.path === 'conflict-check.tex'); if (!row) throw new Error('找不到 conflict-check.tex'); row.click(); return true; })()`);
+    await probe(`document.querySelector('#fileTab').textContent.includes('conflict-check.tex')`, 10000);
+    await js(`document.querySelector('.cm-content').focus(); true`);
+    await send('Input.insertText', { text: '本地未保存改动A ' });
+    await probe(`document.querySelector('#fileTab').classList.contains('dirty')`, 5000);
+
+    const conflictFile = path.join(project, 'conflict-check.tex');
+    await fs.writeFile(conflictFile, '外部程序写入第二版\n');
+    const future1 = new Date(Date.now() + 3000);
+    await fs.utimes(conflictFile, future1, future1);
+    await refocus();
+    check('脏缓冲区遇到磁盘外部改动时弹出 #conflictBar', await probe(`!document.querySelector('#conflictBar').hidden`, 8000));
+
+    // 分支 1：继续编辑当前内容
+    await click('#keepEditingConflict');
+    check('冲突分支 1（继续编辑）：收起横幅并保留本地未保存内容',
+      await probe(`document.querySelector('#conflictBar').hidden && document.querySelector('.cm-content').textContent.includes('本地未保存改动A')`, 5000));
+
+    // 分支 2：覆盖磁盘
+    await refocus();
+    await probe(`!document.querySelector('#conflictBar').hidden`, 8000);
+    await click('#forceSaveConflictFile');
+    const forcedSaved = await probe(`document.querySelector('#conflictBar').hidden && !document.querySelector('#fileTab').classList.contains('dirty')`, 8000);
+    const diskAfterForce = await fs.readFile(conflictFile, 'utf8');
+    check('冲突分支 2（覆盖磁盘）：强制落盘成功且清理脏状态',
+      forcedSaved && diskAfterForce.includes('本地未保存改动A'),
+      `disk=${diskAfterForce.trim()}`);
+
+    // 分支 3：重新加载磁盘版本
+    await js(`document.querySelector('.cm-content').focus(); true`);
+    await send('Input.insertText', { text: '即将丢弃的改动B ' });
+    await probe(`document.querySelector('#fileTab').classList.contains('dirty')`, 5000);
+    await fs.writeFile(conflictFile, '外部程序写入第三版-RELOADED\n');
+    const future2 = new Date(Date.now() + 6000);
+    await fs.utimes(conflictFile, future2, future2);
+    await refocus();
+    await probe(`!document.querySelector('#conflictBar').hidden`, 8000);
+    await click('#reloadConflictFile');
+    check('冲突分支 3（重新加载磁盘）：丢弃本地脏改动并载入外部新内容',
+      await probe(`document.querySelector('#conflictBar').hidden && !document.querySelector('#fileTab').classList.contains('dirty') && document.querySelector('.cm-content').textContent.includes('外部程序写入第三版-RELOADED')`, 8000));
+    await js(`(function(){ var cb = document.querySelector('#autoSaveToggle'); if (cb && !cb.checked) cb.click(); return true; })()`);
+
+    step('写作布局细节、PDF 内查找与专注模式');
+    const layoutMetrics = await js(`(function(){
+      var tabs = Array.from(document.querySelectorAll('.sidebar-tab'));
+      var maxTabH = Math.max.apply(null, tabs.map(function(t){ return t.getBoundingClientRect().height; }));
+      var templatesCollapsed = document.querySelector('#templatesBody') ? document.querySelector('#templatesBody').hidden : false;
+      var toolbarH = document.querySelector('.preview-toolbar') ? document.querySelector('.preview-toolbar').getBoundingClientRect().height : 0;
+      return { maxTabH: Math.round(maxTabH), templatesCollapsed: templatesCollapsed, toolbarH: Math.round(toolbarH) };
+    })()`);
+    check('侧栏标签单行不折行、已有项目默认折叠模板区、PDF 工具栏紧凑单行',
+      layoutMetrics.maxTabH > 0 && layoutMetrics.maxTabH <= 32 && layoutMetrics.templatesCollapsed && layoutMetrics.toolbarH <= 48,
+      `tabH=${layoutMetrics.maxTabH}px templatesCollapsed=${layoutMetrics.templatesCollapsed} previewToolbarH=${layoutMetrics.toolbarH}px`);
+
+    // PDF 内文字查找高亮
+    await js(`(function(){ var s = document.querySelector('#pdfStage'); s.scrollTop = 0; return true; })()`);
+    await sleep(400);
+    await click('#pdfSearchToggle');
+    await js(`(function(){ var i = document.querySelector('#pdfSearchInput'); i.value = '第 1 章'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const pdfHit = await probe(`document.querySelectorAll('#pdfStage .pdf-search-highlight').length > 0`, 10000);
+    const pdfMeta = (await text('#pdfSearchMeta')) || '';
+    check('PDF 内文字查找可定位并渲染高亮框', pdfHit && /\d+\s*\/\s*\d+/.test(pdfMeta), `meta=${pdfMeta}`);
+    await click('#pdfSearchClose');
+    check('关闭 PDF 查找后清空页面高亮框', await probe(`document.querySelector('#pdfSearchBar').hidden && document.querySelectorAll('#pdfStage .pdf-search-highlight').length === 0`, 5000));
+
+    // 专注写作模式与快捷键速查面板
+    await click('#focusModeBtn');
+    const inFocus = await js(`document.querySelector('#workspace').classList.contains('focus-writing') && document.querySelector('.sidebar').offsetParent === null && document.querySelector('.inspector').offsetParent === null`);
+    await click('#focusModeBtn');
+    const outFocus = await js(`!document.querySelector('#workspace').classList.contains('focus-writing') && document.querySelector('.sidebar').offsetParent !== null`);
+    check('专注写作模式可收起两侧栏并无损恢复', inFocus && outFocus);
+
+    await click('#shortcutsHelpBtn');
+    const modalOpen = await js(`Boolean(document.querySelector('#shortcutsModal') && document.querySelector('#shortcutsModal').open)`);
+    await click('#shortcutsClose');
+    const modalClosed = await js(`Boolean(document.querySelector('#shortcutsModal') && !document.querySelector('#shortcutsModal').open)`);
+    check('快捷键速查面板可正常打开与关闭', modalOpen && modalClosed);
+
+    step('重新打开项目接着写');
+    await js(`document.querySelector('.cm-content').focus()`);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 });
+    const cursorBeforeReload = await text('#cursorPos');
+    await js(`window.beforeResumeTest = true`);
+    await send('Page.reload');
+    const resumed = await probe(`!window.beforeResumeTest && document.querySelector('#fileTab').textContent.includes('conflict-check.tex')
+      && document.querySelector('#cursorPos').textContent === ${JSON.stringify(cursorBeforeReload)}
+      && document.querySelector('#rootFile').value === 'main.tex'`, 5000);
+    check('刷新后回到上次章节和光标，编译主文件仍为 main.tex', resumed && cursorBeforeReload !== '行 1, 列 1');
+    check('刷新后自动恢复上次编译生成的 PDF（无需重新编译）', await probe(`document.querySelectorAll('#pdfStage canvas.pdf-canvas').length > 0 && /上次编译/.test(document.querySelector('#previewCaption').textContent)`, 15000));
+    await fs.unlink(conflictFile);
+    await js(`window.beforeFallbackTest = true`);
+    await send('Page.reload');
+    check('上次编辑的章节被删除后打开主文件', await probe(`!window.beforeFallbackTest && document.querySelector('#fileTab').textContent.includes('main.tex')`));
+
+    step('10x 便捷功能：多标签页、保留页码、无选区选段、BibTeX 零切屏导入、一键修复与命令面板');
+    // 1. 多文件标签栏：点开第二个文件后出现标签栏
+    await js(`(function(){ var row = Array.from(document.querySelectorAll('.tree-file')).find(r => r.dataset.path === 'scratch-big.tex'); if (row) row.click(); return true; })()`);
+    await probe(`document.querySelector('#fileTab').textContent.includes('scratch-big.tex')`, 10000);
+    const tabsShown = await probe(`!document.querySelector('#openTabsBar').hidden && document.querySelectorAll('#openTabsBar .open-tab').length >= 2`, 5000);
+    check('打开多个文件后顶部出现可切换的多文件标签栏', tabsShown, `tabs=${await count(`document.querySelectorAll('#openTabsBar .open-tab').length`)}`);
+    await js(`(function(){ var tab = document.querySelector('#openTabsBar .open-tab[data-tab-path="main.tex"] .open-tab-btn'); if (tab) tab.click(); return true; })()`);
+    check('点击标签页瞬间切回 main.tex', await probe(`document.querySelector('#fileTab').textContent.includes('main.tex')`, 5000));
+
+    // 2. 同一文档重编译保留阅读页码
+    await probe(`document.querySelectorAll('#pdfStage canvas.pdf-canvas').length > 0`, 15000);
+    await js(`(function(){ var i = document.querySelector('#pageInput'); i.value = '6'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return true; })()`);
+    await sleep(1200);
+    await fs.appendFile(path.join(project, 'main.tex'), '\n% 保留页码测试\n');
+    await refocus();
+    await sleep(300);
+    await click('#compileButton');
+    await probe(`document.querySelector('#cancelCompileButton').hidden`, 180_000);
+    await sleep(900);
+    const pageAfterRecompile = Number(await value('#pageInput'));
+    check('同一主文件重编译后保留阅读页码（不再跳回第 1 页）', pageAfterRecompile >= 4 && pageAfterRecompile <= 8, `重编译后停在第 ${pageAfterRecompile} 页`);
+
+    // 3. 超级命令面板 (⌘K) 支持 >命令 与 :跳行
+    await click('#commandPaletteBtn');
+    const cmdOpen = await probe(`document.querySelector('#quickOpenModal').open && document.querySelector('#quickOpenInput').value === '>' && document.querySelectorAll('#quickOpenResults .quick-open-item').length >= 8`, 5000);
+    await js(`(function(){ var i = document.querySelector('#quickOpenInput'); i.value = ':10'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await sleep(150);
+    await js(`(function(){ var first = document.querySelector('#quickOpenResults .quick-open-item'); if (first) first.click(); return true; })()`);
+    const jumpedLine = await probe(`!document.querySelector('#quickOpenModal').open && /行 10,/.test(document.querySelector('#cursorPos').textContent)`, 5000);
+    check('⌘K 超级命令面板可检索命令并用 :行号 精准跳转', cmdOpen && jumpedLine, `cursor=${await text('#cursorPos')}`);
+
+    // 4. 无选区 ⌘L 智能识别当前块极速预览
+    await click('#snippetCompileBtn');
+    await probe(`document.querySelector('#cancelCompileButton').hidden`, 120_000);
+    const autoSnippetOk = await probe(`!document.querySelector('#snippetBanner').hidden && document.querySelectorAll('#pdfStage canvas.pdf-canvas').length > 0`, 15000);
+    check('无选区按选段预览可自动识别当前段落/环境并渲染 PDF', autoSnippetOk);
+    await click('#exitSnippetPreview');
+    await probe(`document.querySelector('#snippetBanner').hidden`, 8000);
+
+    // 5. 零切屏粘贴导入 BibTeX（留在 main.tex 同时写入 references.bib 并插入引用）
+    await js(`(function(){ document.querySelector('[data-tab="references"]').click(); return true; })()`);
+    await click('#toggleBibImportBtn');
+    await js(`(function(){ var t = document.querySelector('#bibImportRaw'); t.value = '@article{chen2026yantai,\\n  title = {砚台自动导入测试},\\n  author = {陈研究员},\\n  journal = {软件学报},\\n  year = {2026}\\n}'; return true; })()`);
+    await click('#bibImportSaveInsertBtn');
+    const bibImported = await probe(`document.querySelector('#fileTab').textContent.includes('main.tex') && document.querySelector('#bibList').textContent.includes('chen2026yantai')`, 10000);
+    const bibOnDisk = await fs.readFile(path.join(project, 'references.bib'), 'utf8').catch(() => '');
+    check('零切屏导入 BibTeX 写入磁盘并在正文光标处插入引用', bibImported && bibOnDisk.includes('chen2026yantai'));
+
+    // 6. 文件树右键/更多操作菜单
+    await js(`(function(){ var btn = document.querySelector('.tree-more-btn[data-file-menu="scratch-big.tex"]'); if (btn) btn.click(); return true; })()`);
+    const menuShown = await probe(`!document.querySelector('#fileContextMenu').hidden && document.querySelector('#fileContextMenu').textContent.includes('重命名')`, 5000);
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    check('文件树提供右键/悬停更多菜单（插入引用/重命名/删除）', menuShown);
+
+    // 7. 编译报错一键修复：缺少 booktabs 宏包时给出「一键添加 \\usepackage{booktabs}」按钮并生效
+    await fs.writeFile(path.join(project, 'fix-demo.tex'), '\\documentclass[UTF8]{ctexart}\n\\begin{document}\n\\begin{tabular}{cc}\n\\toprule\nA & B \\\\\n\\bottomrule\n\\end{tabular}\n\\end{document}\n');
+    await click('#refreshTree');
+    await probe(`Boolean(document.querySelector('.tree-file[data-path="fix-demo.tex"]'))`, 8000);
+    await js(`(function(){ var sel = document.querySelector('#rootFile'); sel.value = 'fix-demo.tex'; sel.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await probe(`document.querySelector('#rootFile').value === 'fix-demo.tex'`, 5000);
+    await click('#compileButton');
+    await probe(`document.querySelectorAll('#diagnostics .diagnostic').length > 0`, 120_000);
+    const hasFixBtn = await probe(`Boolean(document.querySelector('#diagnostics .diag-fix-btn') && document.querySelector('#diagnostics .diag-fix-btn').textContent.includes('booktabs'))`, 8000);
+    if (hasFixBtn) await click('#diagnostics .diag-fix-btn');
+    const fixedPackage = hasFixBtn && await probe(`document.querySelector('.cm-content').textContent.includes('\\\\usepackage{booktabs}')`, 8000);
+    check('编译缺少宏包报错提供一键修复按钮并自动写入导言区', hasFixBtn && fixedPackage, `hasFix=${hasFixBtn} fixed=${fixedPackage}`);
+
+    step('100x 写作工作室：KaTeX 实时公式、三套主题、本地快照 Diff、F2 全篇重命名、导言区管理与投稿导出');
+    // 1. 切回 main.tex，验证光标进入公式时弹出 KaTeX 实时渲染 + 公式构建器实时 KaTeX 渲染
+    await js(`(function(){ var sel = document.querySelector('#rootFile'); sel.value = 'main.tex'; sel.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await js(`(function(){ var row = Array.from(document.querySelectorAll('.tree-file')).find(r => r.dataset.path === 'main.tex'); if (row) row.click(); return true; })()`);
+    await probe(`document.querySelector('#fileTab').textContent.includes('main.tex')`, 8000);
+    await js(`(function(){ var i = document.querySelector('#quickOpenInput'); document.querySelector('#commandPaletteBtn').click(); i.value = ':12'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    await sleep(120);
+    await js(`(function(){ var first = document.querySelector('#quickOpenResults .quick-open-item'); if (first) first.click(); return true; })()`);
+    await js(`document.querySelector('.cm-content').focus(); true`);
+    await send('Input.insertText', { text: '\n\\begin{equation}\n  E = mc^2 \\label{eq:smokeold}\n\\end{equation}\nSee \\eqref{eq:smokeold}.\n' });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    const katexBarOk = await probe(`!document.querySelector('#liveMathBar').hidden && Boolean(document.querySelector('#liveMathRender .katex'))`, 10000);
+    // 同时验证插入工具公式构建器实时 KaTeX 预览
+    await js(`(function(){ document.querySelector('[data-tab="insert"]').click(); var t = document.querySelector('#equationInput'); t.value = '\\\\frac{\\\\alpha}{\\\\beta}'; t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const formulaKatexOk = await probe(`!document.querySelector('#formulaLivePreviewWrap').hidden && Boolean(document.querySelector('#formulaLivePreview .katex'))`, 8000);
+    check('光标进入公式与公式构建器均可零延迟 KaTeX 实时渲染', katexBarOk && formulaKatexOk, `liveBar=${katexBarOk} builder=${formulaKatexOk}`);
+
+    // 2. 写作主题切换（宣纸 / 羊皮 / 深夜暗色）+ PDF 护眼底纸
+    await click('#studioMenuBtn');
+    await probe(`!document.querySelector('#studioMenu').hidden`, 4000);
+    await js(`(function(){ document.querySelector('#themePills [data-theme-choice="dark"]').click(); return true; })()`);
+    const darkApplied = await probe(`document.documentElement.dataset.theme === 'dark'`, 3000);
+    await js(`(function(){ document.querySelector('#themePills [data-theme-choice="sepia"]').click(); return true; })()`);
+    const sepiaApplied = await probe(`document.documentElement.dataset.theme === 'sepia'`, 3000);
+    await js(`(function(){ document.querySelector('#themePills [data-theme-choice="light"]').click(); return true; })()`);
+    await click('#studioMenuBtn');
+    check('写作主题可在宣纸、羊皮护眼与深夜暗色间即时切换', darkApplied && sepiaApplied && (await js(`document.documentElement.dataset.theme === 'light'`)));
+
+    // 3. 本地版本快照创建、修改后逐行红绿 Diff 与一键恢复
+    await click('#saveButton').catch(() => {});
+    await sleep(300);
+    await click('#studioMenuBtn');
+    await click('#menuSnapshots');
+    await probe(`document.querySelector('#snapshotModal').open`, 5000);
+    await js(`(function(){ document.querySelector('#snapshotLabelInput').value = '冒烟里程碑'; return true; })()`);
+    await click('#createSnapshotBtn');
+    const snapCreated = await probe(`document.querySelector('#snapshotList').textContent.includes('冒烟里程碑')`, 8000);
+    await click('#snapshotClose');
+    // 在磁盘/编辑器里写入改动后再打开快照查看 Diff 并恢复
+    await js(`document.querySelector('.cm-content').focus(); true`);
+    await send('Input.insertText', { text: '\n% DIFF_MARKER_LINE_999\n' });
+    await click('#saveButton');
+    await probe(`document.querySelector('#saveButton').disabled`, 6000);
+    await click('#studioMenuBtn');
+    await click('#menuSnapshots');
+    await probe(`document.querySelectorAll('#snapshotDiffView .diff-line.diff-add').length > 0`, 8000);
+    const hasColoredDiff = await js(`document.querySelectorAll('#snapshotDiffView .diff-line.diff-add').length > 0`);
+    await js(`(function(){ window.__origConfirm = window.confirm; window.confirm = function(){ return true; }; return true; })()`);
+    await click('#restoreSingleFileBtn');
+    const restoredSnap = await probe(`!document.querySelector('.cm-content').textContent.includes('DIFF_MARKER_LINE_999')`, 8000);
+    await js(`(function(){ if (window.__origConfirm) window.confirm = window.__origConfirm; return true; })()`);
+    await click('#snapshotClose');
+    check('本地版本快照可留档、展示红绿逐行 Diff 并一键恢复原稿', snapCreated && hasColoredDiff && restoredSnap, `created=${snapCreated} diff=${hasColoredDiff} restored=${restoredSnap}`);
+
+    // 4. 跨文件原子重命名 \\label 与 \\eqref
+    await click('#studioMenuBtn');
+    await click('#menuRenameSymbol');
+    await probe(`document.querySelector('#renameSymbolModal').open`, 5000);
+    await js(`(function(){ var f = document.querySelector('#renameSymbolFrom'); var t = document.querySelector('#renameSymbolTo'); f.value = 'eq:smokeold'; t.value = 'eq:smokenew'; t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const renamePreviewOk = await probe(`!document.querySelector('#renameSymbolApply').disabled && document.querySelector('#renameSymbolPreview').textContent.includes('eq:smokenew')`, 8000);
+    if (renamePreviewOk) await click('#renameSymbolApply');
+    const renameApplied = renamePreviewOk && await probe(`!document.querySelector('#renameSymbolModal').open`, 6000);
+    const mainTextAfterRename = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+    check('跨文件原子重命名可预览影响并同步更新 \\label 与 \\eqref', renamePreviewOk && renameApplied && mainTextAfterRename.includes('\\label{eq:smokenew}') && mainTextAfterRename.includes('\\eqref{eq:smokenew}'));
+
+    // 5. 导言区宏包管理 + 写作统计浮窗
+    await click('#studioMenuBtn');
+    await click('#menuPreamble');
+    await probe(`document.querySelector('#preambleModal').open && document.querySelectorAll('.preamble-pkg-card').length >= 12`, 6000);
+    await js(`(function(){ var card = document.querySelector('.preamble-pkg-card[data-pkg="siunitx"]'); if (card) card.click(); return true; })()`);
+    const pkgAdded = await probe(`document.querySelector('.preamble-pkg-card[data-pkg="siunitx"]').classList.contains('loaded')`, 6000);
+    await click('#preambleClose');
+    await click('#wordCount');
+    const statsPopOk = await probe(`!document.querySelector('#statsPopover').hidden && document.querySelector('#statsPopover').textContent.includes('论文写作统计')`, 5000);
+    await click('#wordCount');
+    check('导言区宏包管理可一键启用宏包，点击字数条展示写作进度浮窗', pkgAdded && statsPopOk, `pkg=${pkgAdded} stats=${statsPopOk}`);
+
+    // 6. 投稿打包与递归单文件合并弹窗
+    await click('#studioMenuBtn');
+    await click('#menuExport');
+    await probe(`document.querySelector('#exportModal').open`, 5000);
+    await click('#generateFlattenBtn');
+    const flattenOk = await probe(`!document.querySelector('#flattenPreview').hidden && document.querySelector('#flattenPreview').value.includes('\\\\begin{document}')`, 8000);
+    await click('#exportClose');
+    check('投稿导出弹窗可一键合并单文件 .tex 并就绪 ZIP 打包入口', flattenOk);
 
     step('异常兜底');
     await js(`Promise.reject(new Error('冒烟用的悬空 Promise')); true`);

@@ -336,6 +336,30 @@ function diagnosticHint(message) {
   if (/Double subscript|Double superscript/i.test(message)) {
     return '连续上下标：多字符上下标请用花括号括起来，例如 x_{i,j} 或 a^{b^c}';
   }
+  if (/Extra alignment tab has been changed to \\cr/i.test(message)) {
+    return '表格或公式对齐的 & 数量超出了列定义：请核对 tabular 列数（如 {ccc}）或检查上一行是否漏写了换行符 \\\\';
+  }
+  if (/Something's wrong--perhaps a missing \\item/i.test(message)) {
+    return '列表环境缺少 \\item：请确认 itemize / enumerate 内至少有一条 \\item 条目';
+  }
+  if (/Too many unprocessed floats/i.test(message)) {
+    return '未排版的浮动图表过多：可在导言区加载 placeins 宏包并在章节末尾加 \\FloatBarrier 或 \\clearpage';
+  }
+  if (/Font .+ cannot be found|Package fontspec Error/i.test(message)) {
+    return '找不到指定字体：请确认 \\setCJKmainfont / \\setmainfont 中的字体名称已安装在本机';
+  }
+  if (/Missing \\begin\{document\}/i.test(message)) {
+    return '缺少 \\begin{document}，或导言区里误写了正文文字：请检查导言区是否有游离内容';
+  }
+  if (/Illegal parameter number/i.test(message)) {
+    return '正文中出现了未转义的 #：普通井号请写成 \\#';
+  }
+  if (/Option clash for package/i.test(message)) {
+    return '宏包选项冲突：同一个宏包被重复加载了两次且选项不同，请合并为一条 \\usepackage';
+  }
+  if (/Cannot determine size of graphic/i.test(message)) {
+    return '无法识别图片尺寸或格式：请确认图片未损坏，或改用 PNG / PDF / JPG 格式';
+  }
   return null;
 }
 
@@ -442,16 +466,25 @@ function diagnosticList(output, fallbackFile, { logOutput = '', knownFiles = [] 
   const identity = (item, { withLine = true } = {}) =>
     `${item.kind}:${item.file}${withLine ? `:${item.line}` : ''}:${item.message.replace(/ \([^()]*\)$/, '')}`;
   const located = new Set(found.filter(item => item.line).map(item => identity(item, { withLine: false })));
-  const seen = new Set();
-  const kept = found
-    .filter(item => !/something bad happened inside XeTeX|engine had an unrecoverable error/.test(item.message))
+  const seenIndex = new Map();
+  const kept = [];
+  for (const item of found) {
+    if (/something bad happened inside XeTeX|engine had an unrecoverable error/.test(item.message)) continue;
     // A position-less restatement of a diagnostic that already has a line adds nothing.
-    .filter(item => item.line || !located.has(identity(item, { withLine: false })))
-    .filter(item => {
-      const key = identity(item);
-      if (seen.has(key)) return false;
-      seen.add(key); return true;
-    });
+    if (!item.line && located.has(identity(item, { withLine: false }))) continue;
+    const key = identity(item);
+    if (seenIndex.has(key)) {
+      const idx = seenIndex.get(key);
+      // Real Tectonic prints `error: file:4: Undefined control sequence` BEFORE `! Undefined control sequence.\nl.4 \toprule`.
+      // Upgrade the kept entry when the duplicate carries the richer `(token)` suffix or a hint.
+      if (item.message.length > kept[idx].message.length || (item.hint && !kept[idx].hint)) {
+        kept[idx] = { ...kept[idx], ...item, hint: item.hint || kept[idx].hint };
+      }
+      continue;
+    }
+    seenIndex.set(key, kept.length);
+    kept.push(item);
+  }
   // The list stops at 100 rows, but the missing ones may not simply vanish: the caller reports how many there
   // really were so the log panel can say「另有 N 条未显示」.
   return { items: kept.slice(0, 100), total: kept.length };
@@ -504,18 +537,18 @@ function invalidateFileIndex() {
 
 // The same project tree used to be re-walked by `/api/references`, `/api/search`, both compiles and both
 // SyncTeX lookups; on a thesis with hundreds of files that recursion dominated every request.
-async function getFileIndex(root = currentProjectRoot()) {
+async function getFileIndex(root = currentProjectRoot(), { fresh = false } = {}) {
   if (!root) return [];
   const now = Date.now();
   const cached = fileIndexCache.get(root);
-  if (cached && now - cached.at < fileIndexTtlMs && (cached.files.length < fileIndexLimit || !freshFileIndex.has(currentRequestPath))) return cached.files;
+  if (!fresh && cached && now - cached.at < fileIndexTtlMs && !freshFileIndex.has(currentRequestPath)) return cached.files;
   const scanned = await scanFiles(root);
   fileIndexCache.set(root, { at: Date.now(), files: scanned.files, truncated: scanned.truncated });
   return scanned.files;
 }
 
-async function listFiles(root = currentProjectRoot()) {
-  return getFileIndex(root);
+async function listFiles(root = currentProjectRoot(), options) {
+  return getFileIndex(root, options);
 }
 
 // Neither the scan depth nor the file cap may hide files from the browser without saying so.
@@ -625,6 +658,34 @@ Start writing here.
   }
 };
 
+// The first-paper form accepts ordinary prose. Replace special characters in a single
+// pass so the commands we emit are never re-escaped or interpreted as user markup.
+function firstPaperFiles(input) {
+  if (input.projectRoot !== currentProjectRoot()) fail(409, '当前文件夹已切换，请重新选择论文的保存位置。');
+  const { title, author = '', paragraph } = input;
+  if (typeof title !== 'string' || !title.trim() || title.length > 160) fail(400, '请输入 1 到 160 个字符的论文题目。');
+  if (typeof author !== 'string' || author.length > 100) fail(400, '作者姓名最多可填 100 个字符。');
+  if (typeof paragraph !== 'string' || !paragraph.trim() || paragraph.length > 20000) fail(400, '请填写正文，最多可填 20000 个字符。');
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(title + author + paragraph)) fail(400, '文字中有无法排版的控制字符，请粘贴为纯文本。');
+  const escapes = { '\\': '\\textbackslash{}', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}' };
+  const prose = text => text.trim().replace(/\r\n?/g, '\n').replace(/[\\{}%$&_#^~]/g, ch => escapes[ch] ?? '\\' + ch);
+  return { 'main.tex': String.raw`\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\usepackage{hyperref}
+\title{${prose(title.replace(/\s+/g, ' '))}}
+\author{${prose(author.replace(/\s+/g, ' '))}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{引言}
+% 在下方接着写。段落之间空一行，新增章节可以点上方的“章节”。
+${prose(paragraph)}
+\end{document}
+` };
+}
+
 function parseBibEntries(content, filePath) {
   const entries = [];
   const regex = /@([A-Za-z]+)\s*[{(]\s*([^,\s}]+)\s*,([\s\S]*?)(?=\n\s*@[A-Za-z]+\s*[{(]|$)/g;
@@ -637,13 +698,13 @@ function parseBibEntries(content, filePath) {
       const found = body.match(new RegExp(`\\b${name}\\s*=\\s*(?:\\{([^{}]*(?:\\{[^{}]*\\}[^{}]*)*)\\}|"([^"]*)")`, 'i'));
       return (found?.[1] || found?.[2] || '').replace(/\s+/g, ' ').replace(/[{}]/g, '').trim();
     };
-    entries.push({ key: match[2].trim(), type, title: field('title'), author: field('author'), year: field('year'), file: filePath, line });
+    const venue = field('journal') || field('booktitle') || field('publisher') || field('school');
+    entries.push({ key: match[2].trim(), type, title: field('title'), author: field('author'), year: field('year'), ...(venue ? { venue } : {}), file: filePath, line });
   }
   return entries;
 }
 
-function computePlainWordStats(content) {
-  const withoutComments = content.split(/\r?\n/).map(line => line.replace(/(?<!\\)%.*/, '')).join('\n');
+function computePlainWordStats(withoutComments) {
   const stripped = withoutComments
     .replace(/\\(?:begin|end)\{[^}]*\}/g, ' ')
     .replace(/\\(?:label|ref|eqref|autoref|pageref|cite[a-zA-Z]*|includegraphics|usepackage|documentclass|bibliographystyle|bibliography|input|include)(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
@@ -655,47 +716,354 @@ function computePlainWordStats(content) {
 
 const sectionHeadingRegex = /\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/;
 const sectionLevelMap = { part: 0, chapter: 0, section: 1, subsection: 2, subsubsection: 3, paragraph: 4 };
+const citeCommandRegex = /\\cite[a-zA-Z*]*(?:\s*\[[^\]]*\])*\{([^}]+)\}/g;
+const refCommandRegex = /\\(?:ref|eqref|autoref|pageref|cref|Cref|nameref)\*?\{([^}]+)\}/g;
+const includeGraphicsRegex = /\\includegraphics(?:\s*\[[^\]]*\])*\{([^}]+)\}/g;
+const todoCommentRegex = /(?:^|(?<!\\))%\s*((?:TODO|FIXME|XXX|待补充|待修改|待完善|待确认)[\s:：-]*.*)/i;
 
-// One pass over the project for the citation panel, editor completions, project-wide outline, and word stats;
-// the caller may hand over the files being edited (a single buffer or an array of them) so unsaved content
-// is included.
-async function scanReferences(active, rootFile = null) {
-  if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
-  const buffers = normalizeActive(active);
-  const files = await getFileIndex();
-  const relevant = files.filter(file => /\.(bib|tex)$/i.test(file.path)).slice(0, 200);
-  const bib = [];
+// Per-project file fingerprint cache (`mtimeNs-size`) so saving one chapter in a 100-file thesis only re-reads
+// and re-parses the single file that changed, while keeping unsaved buffers completely separate from disk cache.
+const referenceDiskCache = new Map();
+const MAX_CACHED_PROJECTS = 4;
+const MAX_CACHED_FILES_PER_PROJECT = 600;
+
+function getProjectReferenceCache(root) {
+  let cache = referenceDiskCache.get(root);
+  if (cache) {
+    referenceDiskCache.delete(root);
+    referenceDiskCache.set(root, cache);
+    return cache;
+  }
+  cache = new Map();
+  referenceDiskCache.set(root, cache);
+  while (referenceDiskCache.size > MAX_CACHED_PROJECTS) {
+    const oldestKey = referenceDiskCache.keys().next().value;
+    referenceDiskCache.delete(oldestKey);
+  }
+  return cache;
+}
+
+function buildLabelSnippet(lines, lineIndex) {
+  const from = Math.max(0, lineIndex - 2);
+  const to = Math.min(lines.length - 1, lineIndex + 2);
+  const picked = [];
+  for (let i = from; i <= to; i++) {
+    const text = lines[i].replace(/(?<!\\)%.*/, '').trim();
+    if (!text) continue;
+    if (i < lineIndex && /^\\end\{/.test(text)) continue;
+    if (i > lineIndex && /^\\begin\{/.test(text)) break;
+    picked.push(text);
+    if (picked.join('\n').length >= 220) break;
+  }
+  return picked.join('\n').slice(0, 260);
+}
+
+const mathEnvNames = new Set(['equation', 'align', 'gather', 'multline', 'eqnarray', 'flalign', 'alignat', 'split']);
+
+function extractEnclosingMathForLabel(lines, lineIndex) {
+  let startLine = -1;
+  let envName = null;
+  for (let i = lineIndex; i >= Math.max(0, lineIndex - 15); i--) {
+    const clean = lines[i].replace(/(?<!\\)%.*/, '');
+    if (i < lineIndex && /\\end\{[A-Za-z*]+\}/.test(clean)) break;
+    const m = clean.match(/\\begin\{([A-Za-z]+)\*?\}/);
+    if (m && mathEnvNames.has(m[1])) {
+      startLine = i;
+      envName = m[1];
+      break;
+    }
+  }
+  if (startLine < 0) return null;
+  let endLine = -1;
+  const endRe = new RegExp(`\\\\end\\{${envName}\\*?\\}`);
+  for (let i = lineIndex; i <= Math.min(lines.length - 1, lineIndex + 15); i++) {
+    const clean = lines[i].replace(/(?<!\\)%.*/, '');
+    if (endRe.test(clean)) { endLine = i; break; }
+  }
+  if (endLine < 0) return null;
+  const slice = lines.slice(startLine, endLine + 1)
+    .map(l => l.replace(/(?<!\\)%.*/, ''))
+    .join('\n')
+    .replace(/\\label\{[^}]*\}/g, '')
+    .trim();
+  if (!slice || slice.length > 1400) return null;
+  const inner = slice
+    .replace(new RegExp(`^\\\\begin\\{${envName}\\*?\\}`), '')
+    .replace(new RegExp(`\\\\end\\{${envName}\\*?\\}$`), '')
+    .trim();
+  if (!inner) return null;
+  if (envName === 'align' || envName === 'flalign' || envName === 'alignat') return `\\begin{aligned}\n${inner}\n\\end{aligned}`;
+  if (envName === 'gather') return `\\begin{gathered}\n${inner}\n\\end{gathered}`;
+  return inner;
+}
+
+function readBalancedBraceArg(text, startIdx) {
+  let i = startIdx;
+  while (i < text.length && /\s/.test(text[i])) i++;
+  if (text[i] !== '{') return null;
+  let depth = 0;
+  const start = i + 1;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return { value: text.slice(start, i), end: i + 1 };
+    }
+  }
+  return null;
+}
+
+function extractTexMacros(strippedText) {
+  const macros = {};
+  let count = 0;
+  const maxMacros = 80;
+  // \newcommand{\cmd}[n]{body} / \renewcommand / \providecommand
+  const cmdRe = /\\(?:newcommand|renewcommand|providecommand)\*?\s*\{\s*(\\[A-Za-z]+)\s*\}(?:\s*\[(\d+)\](?:\s*\[[^\]]*\])?)?/g;
+  for (const m of strippedText.matchAll(cmdRe)) {
+    if (count >= maxMacros) break;
+    const name = m[1];
+    const body = readBalancedBraceArg(strippedText, m.index + m[0].length);
+    if (!body || body.value.length > 200) continue;
+    macros[name] = body.value.trim();
+    count++;
+  }
+  // \DeclareMathOperator*{\argmax}{arg\,max}
+  const opRe = /\\DeclareMathOperator(\*?)\s*\{\s*(\\[A-Za-z]+)\s*\}/g;
+  for (const m of strippedText.matchAll(opRe)) {
+    if (count >= maxMacros) break;
+    const star = m[1] || '';
+    const name = m[2];
+    const body = readBalancedBraceArg(strippedText, m.index + m[0].length);
+    if (!body || body.value.length > 120) continue;
+    macros[name] = `\\operatorname${star}{${body.value.trim()}}`;
+    count++;
+  }
+  return macros;
+}
+
+function parseTexSummary(content, filePath) {
+  const lines = content.split(/\r?\n/);
+  const strippedLines = new Array(lines.length);
   const labels = [];
-  const wordCounts = {};
-  const texContents = new Map();
-  for (const file of relevant) {
-    let content = activeContent(buffers, file.path);
-    if (content === null) {
-      try {
-        const stat = await fs.stat(path.join(currentProjectRoot(), file.path));
-        if (stat.size > 2_000_000) continue;
-        content = await fs.readFile(path.join(currentProjectRoot(), file.path), 'utf8');
-      } catch { continue; }
+  const outlineEvents = [];
+  const citedKeys = new Map();
+  const referencedLabels = new Map();
+  const citeOccurrences = [];
+  const refOccurrences = [];
+  const imageOccurrences = [];
+  const includeOccurrences = [];
+  const todos = [];
+  const hasGraphicsPath = /\\graphicspath\s*\{/.test(content);
+  let currentSection = '';
+
+  for (let index = 0; index < lines.length; index++) {
+    const rawLine = lines[index];
+    if (todos.length < 100) {
+      const todoMatch = rawLine.match(todoCommentRegex);
+      if (todoMatch) {
+        todos.push({ file: filePath, line: index + 1, text: todoMatch[1].trim().slice(0, 140) });
+      }
     }
-    if (file.path.toLowerCase().endsWith('.bib')) {
-      bib.push(...parseBibEntries(content, file.path));
-      continue;
+    const clean = rawLine.replace(/(?<!\\)%.*/, '');
+    strippedLines[index] = clean;
+    const heading = clean.match(sectionHeadingRegex);
+    if (heading) {
+      currentSection = heading[2].trim();
+      outlineEvents.push({
+        type: 'heading',
+        file: filePath,
+        line: index + 1,
+        level: sectionLevelMap[heading[1]] ?? 1,
+        kind: heading[1],
+        title: currentSection || '(未命名章节)'
+      });
     }
-    texContents.set(file.path, content);
-    wordCounts[file.path] = computePlainWordStats(content);
-    let currentSection = '';
-    const lines = content.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index].replace(/(?<!\\)%.*/, '');
-      const section = line.match(sectionHeadingRegex);
-      if (section) currentSection = section[2].trim();
-      for (const match of line.matchAll(/\\label\{([^}]+)\}/g)) {
-        labels.push({ key: match[1], file: file.path, line: index + 1, context: currentSection });
+    for (const inc of clean.matchAll(/\\(?:input|include)\{([^}]+)\}/g)) {
+      const target = inc[1].trim();
+      outlineEvents.push({ type: 'include', target });
+      if (target && includeOccurrences.length < 200) {
+        includeOccurrences.push({ target, file: filePath, line: index + 1 });
+      }
+    }
+    for (const img of clean.matchAll(includeGraphicsRegex)) {
+      const target = img[1].trim();
+      if (target && imageOccurrences.length < 200) {
+        imageOccurrences.push({ target, file: filePath, line: index + 1 });
+      }
+    }
+    for (const match of clean.matchAll(/\\label\{([^}]+)\}/g)) {
+      const key = match[1].trim();
+      if (key) {
+        const mathTex = extractEnclosingMathForLabel(lines, index);
+        labels.push({
+          key,
+          file: filePath,
+          line: index + 1,
+          context: currentSection,
+          snippet: buildLabelSnippet(lines, index),
+          ...(mathTex ? { mathTex } : {})
+        });
+      }
+    }
+    for (const match of clean.matchAll(citeCommandRegex)) {
+      for (const rawKey of match[1].split(',')) {
+        const key = rawKey.trim();
+        if (!key) continue;
+        citedKeys.set(key, (citedKeys.get(key) || 0) + 1);
+        if (citeOccurrences.length < 500) citeOccurrences.push({ key, file: filePath, line: index + 1 });
+      }
+    }
+    for (const match of clean.matchAll(refCommandRegex)) {
+      for (const rawKey of match[1].split(',')) {
+        const key = rawKey.trim();
+        if (!key) continue;
+        referencedLabels.set(key, (referencedLabels.get(key) || 0) + 1);
+        if (refOccurrences.length < 500) refOccurrences.push({ key, file: filePath, line: index + 1 });
       }
     }
   }
 
-  const knownTex = [...texContents.keys()];
+  const strippedJoined = strippedLines.join('\n');
+  const wordStats = computePlainWordStats(strippedJoined);
+  const macros = extractTexMacros(strippedJoined);
+
+  return {
+    wordStats,
+    labels,
+    outlineEvents,
+    citedKeys,
+    referencedLabels,
+    citeOccurrences,
+    refOccurrences,
+    imageOccurrences,
+    includeOccurrences,
+    todos,
+    hasGraphicsPath,
+    macros
+  };
+}
+
+// One pass over the project for the citation panel, editor completions, project-wide outline, and word stats;
+// the caller may hand over the files being edited (a single buffer or an array of them) so unsaved content
+// is included. Unchanged disk files reuse their `mtimeNs-size` cached summary without re-reading disk.
+async function scanReferences(active, rootFile = null) {
+  const root = currentProjectRoot();
+  if (!root) fail(400, '请先打开项目文件夹');
+  const buffers = normalizeActive(active);
+  const files = await getFileIndex(root);
+  const bibFiles = files.filter(file => /\.bib$/i.test(file.path));
+  const texFiles = files.filter(file => /\.tex$/i.test(file.path));
+  const activeSet = new Set(buffers.map(b => b.path));
+  const prioritizedTex = [];
+  const restTex = [];
+  for (const f of texFiles) {
+    if (f.path === rootFile || activeSet.has(f.path)) prioritizedTex.push(f);
+    else restTex.push(f);
+  }
+  const relevant = [...bibFiles, ...prioritizedTex, ...restTex].slice(0, 200);
+  const projCache = getProjectReferenceCache(root);
+  const rawBib = [];
+  const rawLabels = [];
+  const wordCounts = {};
+  const texSummaries = new Map();
+  const citeTotals = new Map();
+  const refTotals = new Map();
+  let cacheHits = 0;
+
+  for (const file of relevant) {
+    const isBib = file.path.toLowerCase().endsWith('.bib');
+    const unsaved = activeContent(buffers, file.path);
+    if (unsaved !== null) {
+      if (isBib) {
+        rawBib.push(...parseBibEntries(unsaved, file.path));
+      } else {
+        const summary = parseTexSummary(unsaved, file.path);
+        texSummaries.set(file.path, summary);
+        wordCounts[file.path] = summary.wordStats;
+        rawLabels.push(...summary.labels);
+        for (const [k, c] of summary.citedKeys) citeTotals.set(k, (citeTotals.get(k) || 0) + c);
+        for (const [k, c] of summary.referencedLabels) refTotals.set(k, (refTotals.get(k) || 0) + c);
+      }
+      continue;
+    }
+
+    const fullPath = path.join(root, file.path);
+    let stat;
+    try {
+      stat = await fs.lstat(fullPath, { bigint: true });
+    } catch {
+      projCache.delete(file.path);
+      continue;
+    }
+    if (!stat.isFile() || stat.size > 2_000_000n) {
+      projCache.delete(file.path);
+      continue;
+    }
+    const fp = `${stat.mtimeNs}-${stat.size}`;
+    let entry = projCache.get(file.path);
+    if (entry && entry.fingerprint === fp && entry.isBib === isBib) {
+      cacheHits++;
+    } else {
+      let content;
+      try {
+        const real = await fs.realpath(fullPath);
+        if (!inside(root, real)) {
+          projCache.delete(file.path);
+          continue;
+        }
+        content = await fs.readFile(real, 'utf8');
+      } catch {
+        projCache.delete(file.path);
+        continue;
+      }
+      entry = {
+        fingerprint: fp,
+        isBib,
+        bibEntries: isBib ? parseBibEntries(content, file.path) : null,
+        texSummary: isBib ? null : parseTexSummary(content, file.path)
+      };
+      projCache.set(file.path, entry);
+    }
+
+    if (isBib) {
+      rawBib.push(...entry.bibEntries);
+    } else {
+      const summary = entry.texSummary;
+      texSummaries.set(file.path, summary);
+      wordCounts[file.path] = summary.wordStats;
+      rawLabels.push(...summary.labels);
+      for (const [k, c] of summary.citedKeys) citeTotals.set(k, (citeTotals.get(k) || 0) + c);
+      for (const [k, c] of summary.referencedLabels) refTotals.set(k, (refTotals.get(k) || 0) + c);
+    }
+  }
+
+  if (projCache.size > MAX_CACHED_FILES_PER_PROJECT) {
+    const keep = new Set(relevant.map(file => file.path));
+    for (const cachedPath of projCache.keys()) {
+      if (!keep.has(cachedPath)) projCache.delete(cachedPath);
+      if (projCache.size <= MAX_CACHED_FILES_PER_PROJECT) break;
+    }
+  }
+
+  const labelDefCounts = new Map();
+  for (const item of rawLabels) {
+    labelDefCounts.set(item.key, (labelDefCounts.get(item.key) || 0) + 1);
+  }
+  const bib = rawBib.map(item => ({
+    ...item,
+    citeCount: citeTotals.get(item.key) || 0
+  }));
+  const labels = rawLabels.map(item => ({
+    ...item,
+    refCount: refTotals.get(item.key) || 0,
+    duplicate: (labelDefCounts.get(item.key) || 0) > 1
+  }));
+  const uncitedCount = bib.filter(item => item.citeCount === 0).length;
+  const duplicateLabelCount = labels.filter(item => item.duplicate).length;
+
+  const knownTex = [...texSummaries.keys()];
   const projectOutline = [];
   const visited = new Set();
   const resolveInclude = (rawTarget, fromFile) => {
@@ -711,35 +1079,121 @@ async function scanReferences(active, rootFile = null) {
     return null;
   };
   const walkTex = (filePath, depth = 0) => {
-    if (!filePath || depth > 6 || visited.has(filePath) || !texContents.has(filePath)) return;
+    if (!filePath || depth > 6 || visited.has(filePath) || !texSummaries.has(filePath)) return;
     visited.add(filePath);
-    const lines = texContents.get(filePath).split(/\r?\n/);
-    for (let idx = 0; idx < lines.length; idx++) {
-      const clean = lines[idx].replace(/(?<!\\)%.*/, '');
-      const heading = clean.match(sectionHeadingRegex);
-      if (heading) {
+    const { outlineEvents } = texSummaries.get(filePath);
+    for (const event of outlineEvents) {
+      if (event.type === 'heading') {
         projectOutline.push({
-          file: filePath,
-          line: idx + 1,
-          level: sectionLevelMap[heading[1]] ?? 1,
-          kind: heading[1],
-          title: heading[2].trim() || '(未命名章节)'
+          file: event.file,
+          line: event.line,
+          level: event.level,
+          kind: event.kind,
+          title: event.title
         });
-      }
-      for (const inc of clean.matchAll(/\\(?:input|include)\{([^}]+)\}/g)) {
-        const child = resolveInclude(inc[1], filePath);
+      } else if (event.type === 'include') {
+        const child = resolveInclude(event.target, filePath);
         if (child) walkTex(child, depth + 1);
       }
     }
   };
-  if (rootFile && texContents.has(rootFile)) {
+  if (rootFile && texSummaries.has(rootFile)) {
     walkTex(rootFile);
   }
   for (const texFile of knownTex) {
     if (!visited.has(texFile)) walkTex(texFile);
   }
 
-  return { bib, labels, wordCounts, projectOutline, filesScanned: relevant.length };
+  const definedBibKeys = new Set(bib.map(item => item.key));
+  const definedLabelKeys = new Set(labels.map(item => item.key));
+  const imageFiles = files.filter(f => f.type === 'image').map(f => f.path);
+  const imagePathSet = new Set(imageFiles);
+  const imageBaseSet = new Set();
+  for (const imgPath of imageFiles) {
+    const base = path.posix.basename(imgPath);
+    imageBaseSet.add(base);
+    imageBaseSet.add(base.replace(/\.[^.]+$/, ''));
+  }
+  const hasAnyGraphicsPath = [...texSummaries.values()].some(s => s.hasGraphicsPath);
+  const imageExtList = ['', '.png', '.jpg', '.jpeg', '.pdf', '.svg', '.eps'];
+  const imageExists = (rawTarget, fromFile) => {
+    if (!rawTarget || rawTarget.includes('\\')) return true;
+    const norm = rawTarget.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm) return true;
+    const dir = path.posix.dirname(fromFile);
+    for (const ext of imageExtList) {
+      const candidate = norm + ext;
+      if (imagePathSet.has(candidate)) return true;
+      if (dir && dir !== '.' && imagePathSet.has(path.posix.normalize(`${dir}/${candidate}`))) return true;
+    }
+    if (hasAnyGraphicsPath || !norm.includes('/')) {
+      const base = path.posix.basename(norm);
+      if (imageBaseSet.has(base) || imageBaseSet.has(base.replace(/\.[^.]+$/, ''))) return true;
+    }
+    return false;
+  };
+
+  const undefinedCites = [];
+  const undefinedRefs = [];
+  const missingImages = [];
+  const missingInputs = [];
+  const todos = [];
+  for (const [texPath, summary] of texSummaries) {
+    for (const occ of summary.citeOccurrences || []) {
+      if (undefinedCites.length >= 100) break;
+      if (occ.key.includes('\\')) continue;
+      if (!definedBibKeys.has(occ.key)) undefinedCites.push(occ);
+    }
+    for (const occ of summary.refOccurrences || []) {
+      if (undefinedRefs.length >= 100) break;
+      if (occ.key.includes('\\')) continue;
+      if (!definedLabelKeys.has(occ.key)) undefinedRefs.push(occ);
+    }
+    for (const occ of summary.imageOccurrences || []) {
+      if (missingImages.length >= 100) break;
+      if (!imageExists(occ.target, texPath)) missingImages.push(occ);
+    }
+    for (const occ of summary.includeOccurrences || []) {
+      if (missingInputs.length >= 100) break;
+      if (occ.target.includes('\\') || /\.(aux|bbl|toc|lof|lot)$/i.test(occ.target)) continue;
+      if (!resolveInclude(occ.target, texPath)) missingInputs.push(occ);
+    }
+    for (const todo of summary.todos || []) {
+      if (todos.length >= 100) break;
+      todos.push(todo);
+    }
+  }
+  const hasBib = bib.length > 0 || relevant.some(f => f.path.toLowerCase().endsWith('.bib'));
+  const health = {
+    hasBib,
+    undefinedCites,
+    undefinedRefs,
+    missingImages,
+    missingInputs,
+    todos,
+    issueCount: (hasBib ? undefinedCites.length : 0) + undefinedRefs.length + missingImages.length + missingInputs.length + duplicateLabelCount
+  };
+  const macros = {};
+  for (const summary of texSummaries.values()) {
+    if (!summary.macros) continue;
+    for (const [k, v] of Object.entries(summary.macros)) {
+      if (Object.keys(macros).length >= 120) break;
+      macros[k] = v;
+    }
+  }
+
+  return {
+    bib,
+    labels,
+    wordCounts,
+    projectOutline,
+    filesScanned: relevant.length,
+    uncitedCount,
+    duplicateLabelCount,
+    cacheHits,
+    health,
+    macros
+  };
 }
 const perFileMatchLimit = 50;
 // A synchronous scan of the project is fine while it only reads and compares text, so it keeps a soft budget of
@@ -1032,19 +1486,19 @@ async function loadSyncTex(rootRel) {
   try {
     realGz = await fs.realpath(gzPath);
     if (!inside(currentProjectRoot(), realGz)) return null;
-    stat = await fs.stat(realGz);
-    if (!stat.isFile() || stat.size > 25_000_000) return null;
+    stat = await fs.stat(realGz, { bigint: true });
+    if (!stat.isFile() || stat.size > 25_000_000n) return null;
   } catch {
     return null;
   }
   // The key is the resolved path: two spellings of one file must not occupy two entries, and a symlinked build
   // directory must not hand its map to another project.
-  const cacheKey = `${currentProjectRoot()}:${realGz}:${Math.round(stat.mtimeMs)}:${stat.size}`;
+  const cacheKey = `${currentProjectRoot()}:${realGz}:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
   if (syncTexCache.has(cacheKey)) return syncTexCache.get(cacheKey);
 
   let raw;
   try {
-    raw = zlib.gunzipSync(await fs.readFile(gzPath)).toString('utf8');
+    raw = zlib.gunzipSync(await fs.readFile(realGz)).toString('utf8');
   } catch {
     return null;
   }
@@ -1085,7 +1539,8 @@ async function loadSyncTex(rootRel) {
 
   const scaleToBp = (unit * (magnification / 1000)) / 65781.76;
   const toBp = value => value * scaleToBp;
-  const records = [];
+  const parsed = { files: new Map(), pages: new Map() };
+  let order = 0;
   let currentPage = 0;
 
   for (const line of lines) {
@@ -1108,7 +1563,7 @@ async function loadSyncTex(rootRel) {
       const file = tagToFile.get(Number(m[1]));
       const lineNum = Number(m[2]);
       if (!file || lineNum <= 0) continue;
-      records.push({
+      indexSyncRecord(parsed, order++, {
         page: currentPage,
         file,
         line: lineNum,
@@ -1125,7 +1580,7 @@ async function loadSyncTex(rootRel) {
       const file = tagToFile.get(Number(m[1]));
       const lineNum = Number(m[2]);
       if (!file || lineNum <= 0) continue;
-      records.push({
+      indexSyncRecord(parsed, order++, {
         page: currentPage,
         file,
         line: lineNum,
@@ -1139,7 +1594,6 @@ async function loadSyncTex(rootRel) {
     }
   }
 
-  const parsed = { records };
   if (syncTexCache.size >= 4) {
     const oldest = syncTexCache.keys().next().value;
     syncTexCache.delete(oldest);
@@ -1148,23 +1602,53 @@ async function loadSyncTex(rootRel) {
   return parsed;
 }
 
-function forwardSyncTex(syncData, fileRel, targetLine) {
-  if (!syncData?.records?.length) return { found: false };
-  const fileRecords = syncData.records.filter(r => r.file === fileRel);
-  if (!fileRecords.length) return { found: false };
-  const compact = fileRecords.filter(r => (r.h + r.d) <= 260);
-  const pool = compact.length ? compact : fileRecords;
-
-  let minDiff = Infinity;
-  for (const r of pool) {
-    const diff = Math.abs(r.line - targetLine);
-    if (diff < minDiff) minDiff = diff;
+// Keep the best record for each source line, plus the drawable records on each page.
+function indexSyncRecord(index, order, record) {
+  const compact = record.h + record.d <= 260;
+  if (compact) {
+    if (!index.pages.has(record.page)) index.pages.set(record.page, []);
+    index.pages.get(record.page).push(record);
   }
-  if (minDiff > 80) return { found: false };
+  let file = index.files.get(record.file);
+  if (!file || (compact && !file.compact)) {
+    // Tall boxes are a fallback only when the entire source file lacks compact records.
+    file = { compact, lines: new Map() };
+    index.files.set(record.file, file);
+  }
+  if (file.compact !== compact) return;
+  const preferred = record.kind === 'box' && record.w > 8 && record.h + record.d < 140;
+  const previous = file.lines.get(record.line);
+  if (!previous || (preferred && !previous.preferred)) {
+    file.lines.set(record.line, { record, preferred, order });
+  }
+}
 
-  const near = pool.filter(r => Math.abs(r.line - targetLine) === minDiff);
-  const preferredBox = near.find(r => r.kind === 'box' && r.w > 8 && (r.h + r.d) < 140);
-  const best = preferredBox || near[0];
+function nearestSyncRecord(lines, target) {
+  if (!lines || !Number.isFinite(target)) return null;
+  const exact = lines.get(target);
+  if (exact) return exact.record;
+  // Lookup has always allowed at most 80 lines of drift. Probe that bounded window
+  // directly, including fractional target lines accepted by the HTTP API.
+  const floor = Math.floor(target);
+  const ceil = Math.ceil(target);
+  for (let offset = 0; offset <= 80; offset++) {
+    const lower = floor - offset;
+    const upper = ceil + offset;
+    const left = target - lower <= 80 && lines.get(lower);
+    const right = upper - target <= 80 && lines.get(upper);
+    if (!left && !right) continue;
+    if (!left) return right.record;
+    if (!right) return left.record;
+    if (target - lower !== upper - target) return target - lower < upper - target ? left.record : right.record;
+    if (left.preferred !== right.preferred) return left.preferred ? left.record : right.record;
+    return left.order < right.order ? left.record : right.record;
+  }
+  return null;
+}
+
+function forwardSyncTex(syncData, fileRel, targetLine) {
+  const best = nearestSyncRecord(syncData?.files.get(fileRel)?.lines, targetLine);
+  if (!best) return { found: false };
   return {
     found: true,
     page: best.page,
@@ -1178,9 +1662,8 @@ function forwardSyncTex(syncData, fileRel, targetLine) {
 }
 
 function reverseSyncTex(syncData, page, xBp, yBp) {
-  if (!syncData?.records?.length) return { found: false };
-  const pageRecords = syncData.records.filter(r => r.page === page && (r.h + r.d) <= 260);
-  if (!pageRecords.length) return { found: false };
+  const pageRecords = syncData?.pages.get(page);
+  if (!pageRecords?.length) return { found: false };
 
   let best = null;
   let bestScore = Infinity;
@@ -1558,14 +2041,14 @@ async function api(req, res, url) {
     const selected = result.output.trim();
     if (!selected) fail(400, '未选择文件夹');
     activeProjectRoot = await openProjectRoot(selected);
-    json(res, 200, { projectRoot: activeProjectRoot, files: await listFiles(activeProjectRoot) }); return;
+    json(res, 200, { projectRoot: activeProjectRoot, files: await listFiles(activeProjectRoot, { fresh: true }) }); return;
   }
   if (route === '/api/project/open' && req.method === 'POST') {
     const input = await jsonBody(req);
     if (typeof input.path !== 'string' || !input.path.trim()) fail(400, '请输入文件夹路径');
     const candidate = input.path.startsWith('~' + path.sep) ? path.join(os.homedir(), input.path.slice(2)) : input.path;
     activeProjectRoot = await openProjectRoot(candidate);
-    json(res, 200, { projectRoot: activeProjectRoot, files: await listFiles(activeProjectRoot) }); return;
+    json(res, 200, { projectRoot: activeProjectRoot, files: await listFiles(activeProjectRoot, { fresh: true }) }); return;
   }
   if (route === '/api/project/reveal' && req.method === 'POST') {
     if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
@@ -1575,7 +2058,7 @@ async function api(req, res, url) {
   }
   if (route === '/api/tree' && req.method === 'GET') {
     if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
-    const files = await listFiles();
+    const files = await listFiles(currentProjectRoot(), { fresh: true });
     // The browser has to say「仅显示前 800 个文件」instead of quietly showing a short tree.
     json(res, 200, { files, truncated: indexTruncated() || files.length >= fileIndexLimit }); return;
   }
@@ -1615,13 +2098,68 @@ async function api(req, res, url) {
     invalidateFileIndex();
     json(res, 201, { path: rel, mtimeMs: (await fs.stat(absolute)).mtimeMs }); return;
   }
+  if (route === '/api/file' && req.method === 'DELETE') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    if (compileJob) fail(409, '编译正在进行，请稍候再删除文件');
+    const queryPath = url.searchParams.get('path');
+    const targetInput = queryPath || (await jsonBody(req).catch(() => ({}))).path;
+    const allAllowed = new Set([...editableExtensions, ...imageExtensions]);
+    const { absolute, rel } = await projectFile(targetInput, { extensions: allAllowed });
+    const lstat = await fs.lstat(absolute);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) fail(400, '不能删除符号链接或非普通文件');
+    await fs.unlink(absolute);
+    referenceDiskCache.get(currentProjectRoot())?.delete(rel);
+    invalidateFileIndex();
+    json(res, 200, { ok: true, path: rel, files: await listFiles() }); return;
+  }
+  if (route === '/api/file/rename' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    if (compileJob) fail(409, '编译正在进行，请稍候再重命名文件');
+    const input = await jsonBody(req);
+    const allAllowed = new Set([...editableExtensions, ...imageExtensions]);
+    const { absolute: fromAbs, rel: fromRel } = await projectFile(input.from, { extensions: allAllowed });
+    const srcStat = await fs.lstat(fromAbs);
+    if (srcStat.isSymbolicLink() || !srcStat.isFile()) fail(400, '不能重命名符号链接或非普通文件');
+    const fromExt = path.extname(fromRel).toLowerCase();
+    const sameCategory = editableExtensions.has(fromExt) ? editableExtensions : imageExtensions;
+    const { absolute: toAbs, rel: toRel } = await projectFile(input.to, { create: true, extensions: sameCategory });
+    if (fromRel === toRel) {
+      json(res, 200, { ok: true, from: fromRel, to: toRel, unchanged: true, files: await listFiles() }); return;
+    }
+    try {
+      const dstStat = await fs.lstat(toAbs);
+      if (dstStat.dev !== srcStat.dev || dstStat.ino !== srcStat.ino) {
+        fail(409, '目标文件已存在，请换一个名称');
+      }
+    } catch (error) {
+      if (error.status) throw error;
+      if (error.code !== 'ENOENT') throw error;
+    }
+    await fs.rename(fromAbs, toAbs);
+    const projCache = referenceDiskCache.get(currentProjectRoot());
+    projCache?.delete(fromRel);
+    projCache?.delete(toRel);
+    invalidateFileIndex();
+    json(res, 200, { ok: true, from: fromRel, to: toRel, files: await listFiles() }); return;
+  }
+  if (route === '/api/file/reveal' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const input = await jsonBody(req);
+    const allAllowed = new Set([...editableExtensions, ...imageExtensions]);
+    const { absolute } = await projectFile(input.path, { extensions: allAllowed });
+    if (process.platform !== 'darwin') fail(400, '仅支持在 macOS Finder 中定位');
+    await run('open', ['-R', absolute], { timeout: 10_000 });
+    json(res, 200, { ok: true }); return;
+  }
   if (route === '/api/template' && req.method === 'POST') {
     if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
     const input = await jsonBody(req);
     // `templates[input.kind]` alone answers with `Object.prototype`, so `kind:"constructor"` used to report 201
     // while writing nothing at all.
-    if (typeof input.kind !== 'string' || !Object.hasOwn(templates, input.kind)) fail(400, '未知模板');
-    const files = templates[input.kind];
+    let files;
+    if (input.kind === 'first-paper') files = firstPaperFiles(input);
+    else if (typeof input.kind === 'string' && Object.hasOwn(templates, input.kind)) files = templates[input.kind];
+    else fail(400, '未知模板');
     const names = Object.keys(files);
     // Every name is checked before the first write: two template files must never land as a half-written pair.
     for (const name of names) {
@@ -1685,6 +2223,50 @@ async function api(req, res, url) {
     json(res, 200, reverseSyncTex(syncData, Math.max(1, Number(input.page) || 1), Number(input.x) || 0, Number(input.y) || 0));
     return;
   }
+  if (route === '/api/pdf/info' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const { rel } = await projectFile(url.searchParams.get('rootFile'), { extensions: new Set(['.tex']) });
+    const stem = path.basename(rel, '.tex');
+    const buildId = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 12);
+    let outdir;
+    try {
+      outdir = await buildSubdirForRead(buildId);
+    } catch (error) {
+      if (error.status === 404 || error.code === 'ENOENT') {
+        json(res, 200, { available: false, pdfUrl: null, pdfFingerprint: null, synctexAvailable: false }); return;
+      }
+      throw error;
+    }
+    const pdfPath = path.join(outdir, `${stem}.pdf`);
+    try {
+      const realPdf = await fs.realpath(pdfPath);
+      if (!inside(currentProjectRoot(), realPdf)) fail(400, '不能访问项目目录之外的文件');
+      const stat = await fs.stat(realPdf, { bigint: true });
+      if (!stat.isFile() || stat.size === 0n || stat.size > 25_000_000n) {
+        json(res, 200, { available: false, pdfUrl: null, pdfFingerprint: null, synctexAvailable: false }); return;
+      }
+      const pdfFingerprint = `${stat.mtimeNs}-${stat.size}`;
+      let synctexAvailable = false;
+      try {
+        const realSync = await fs.realpath(path.join(outdir, `${stem}.synctex.gz`));
+        if (inside(currentProjectRoot(), realSync) && (await fs.stat(realSync)).isFile()) synctexAvailable = true;
+      } catch {}
+      json(res, 200, {
+        available: true,
+        pdfUrl: `/api/pdf?rootFile=${encodeURIComponent(rel)}&v=${encodeURIComponent(pdfFingerprint)}`,
+        pdfFingerprint,
+        mtimeMs: Number(stat.mtimeNs / 1_000_000n),
+        size: Number(stat.size),
+        synctexAvailable
+      }); return;
+    } catch (error) {
+      if (error.status) throw error;
+      if (error.code === 'ENOENT') {
+        json(res, 200, { available: false, pdfUrl: null, pdfFingerprint: null, synctexAvailable: false }); return;
+      }
+      throw error;
+    }
+  }
   if (route === '/api/pdf' && (req.method === 'GET' || req.method === 'HEAD')) {
     let pdfName;
     let pdfPath;
@@ -1741,16 +2323,847 @@ async function api(req, res, url) {
     await sendFile(req, res, absolute, { contentType: mime, maxBytes: 25_000_000, stat });
     return;
   }
+  if (route === '/api/snapshots' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    json(res, 200, { snapshots: await listSnapshots() });
+    return;
+  }
+  if (route === '/api/snapshots' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const input = await jsonBody(req).catch(() => ({}));
+    const label = typeof input.label === 'string' ? input.label.trim().slice(0, 80) : '';
+    const trigger = ['manual', 'compile', 'auto'].includes(input.trigger) ? input.trigger : 'manual';
+    json(res, 201, await createSnapshot({ label, trigger }));
+    return;
+  }
+  if (route === '/api/snapshots' && req.method === 'DELETE') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const id = url.searchParams.get('id');
+    json(res, 200, await deleteSnapshot(id));
+    return;
+  }
+  if (route === '/api/snapshots/detail' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const id = url.searchParams.get('id');
+    json(res, 200, await getSnapshotDetail(id));
+    return;
+  }
+  if (route === '/api/snapshots/file' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const id = url.searchParams.get('id');
+    const fileRel = url.searchParams.get('path');
+    json(res, 200, await getSnapshotFile(id, fileRel));
+    return;
+  }
+  if (route === '/api/snapshots/restore' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    if (compileJob) fail(409, '编译正在进行，请稍候再恢复快照');
+    const input = await jsonBody(req);
+    const targetPath = typeof input.path === 'string' && input.path.trim() ? input.path.trim() : null;
+    json(res, 200, await restoreSnapshot(input.id, targetPath));
+    return;
+  }
+  if (route === '/api/refactor/rename' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const input = await jsonBody(req);
+    json(res, 200, await refactorRenameSymbol(input));
+    return;
+  }
+  if (route === '/api/export/flatten' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const input = await jsonBody(req);
+    json(res, 200, await flattenTexProject(input.rootFile, { stripComments: Boolean(input.stripComments) }));
+    return;
+  }
+  if (route === '/api/export/bundle' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const rootFile = url.searchParams.get('rootFile') || '';
+    const includePdf = url.searchParams.get('includePdf') !== '0';
+    const { buffer, filename } = await buildProjectSubmissionZip({ rootFile, includePdf });
+    const { attachment } = inlineDisposition(filename);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': attachment,
+      'Content-Length': buffer.length,
+      'Cache-Control': 'no-store'
+    });
+    res.end(buffer);
+    return;
+  }
+  if (route === '/api/bib/fetch' && req.method === 'POST') {
+    const input = await jsonBody(req);
+    json(res, 200, await fetchBibtexFromIdentifier(input.query));
+    return;
+  }
   if (apiRoutes.has(route)) fail(405, '方法不允许');
   fail(404, '接口不存在');
 }
 
 const apiRoutes = new Set([
   '/api/status', '/api/project/choose', '/api/project/open', '/api/project/reveal', '/api/tree',
-  '/api/search', '/api/references', '/api/file', '/api/template', '/api/upload', '/api/compile',
-  '/api/compile/snippet', '/api/compile/cancel', '/api/synctex/forward', '/api/synctex/reverse',
-  '/api/pdf', '/api/pdf/reveal', '/api/build/clean', '/api/asset'
+  '/api/search', '/api/references', '/api/file', '/api/file/rename', '/api/file/reveal',
+  '/api/template', '/api/upload', '/api/compile', '/api/compile/snippet', '/api/compile/cancel',
+  '/api/synctex/forward', '/api/synctex/reverse', '/api/pdf', '/api/pdf/info', '/api/pdf/reveal',
+  '/api/build/clean', '/api/asset',
+  '/api/snapshots', '/api/snapshots/detail', '/api/snapshots/file', '/api/snapshots/restore',
+  '/api/refactor/rename', '/api/export/flatten', '/api/export/bundle', '/api/bib/fetch'
 ]);
+
+// =========================================================================
+// Local Snapshot Time Machine (.latex-tools/snapshots/)
+// =========================================================================
+const snapshotIdPattern = /^[A-Za-z0-9_-]{6,64}$/;
+const SNAPSHOT_MAX_FILES = 400;
+const SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SNAPSHOT_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const SNAPSHOT_MAX_AUTO = 25;
+const SNAPSHOT_MAX_MANUAL = 60;
+
+function validSnapshotId(id) {
+  if (typeof id !== 'string' || !snapshotIdPattern.test(id)) fail(400, '快照编号无效');
+  return id;
+}
+
+async function safeSnapshotsDir({ create = false } = {}) {
+  const root = currentProjectRoot();
+  if (!root) fail(400, '请先打开项目文件夹');
+  const dotDir = path.join(root, '.latex-tools');
+  const snapDir = path.join(dotDir, 'snapshots');
+  for (const probe of [dotDir, snapDir]) {
+    let stat;
+    try {
+      stat = await fs.lstat(probe);
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        if (!create) return null;
+        await fs.mkdir(probe, { recursive: false }).catch(err => { if (err.code !== 'EEXIST') throw err; });
+        stat = await fs.lstat(probe);
+      } else {
+        throw error;
+      }
+    }
+    if (stat.isSymbolicLink()) fail(400, '.latex-tools 目录不能是符号链接');
+    if (!stat.isDirectory()) fail(400, '.latex-tools 不是文件夹');
+  }
+  const realDir = await fs.realpath(snapDir);
+  if (!inside(root, realDir)) fail(400, '不能访问项目目录之外的文件');
+  return realDir;
+}
+
+async function readSnapshotIndex(snapDir) {
+  if (!snapDir) return [];
+  const indexPath = path.join(snapDir, 'index.json');
+  try {
+    const stat = await fs.lstat(indexPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return [];
+    const parsed = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+    if (Array.isArray(parsed)) return parsed;
+  } catch {}
+  // Self-heal by scanning snapshot json files if index.json is missing/corrupt
+  try {
+    const entries = await fs.readdir(snapDir, { withFileTypes: true });
+    const rebuilt = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name === 'index.json') continue;
+      const id = entry.name.slice(0, -5);
+      if (!snapshotIdPattern.test(id)) continue;
+      try {
+        const raw = JSON.parse(await fs.readFile(path.join(snapDir, entry.name), 'utf8'));
+        if (raw && typeof raw.id === 'string' && raw.files && typeof raw.files === 'object') {
+          rebuilt.push({
+            id: raw.id,
+            label: raw.label || '',
+            trigger: raw.trigger || 'manual',
+            createdAt: raw.createdAt || Date.now(),
+            hash: raw.hash || '',
+            fileCount: Object.keys(raw.files).length,
+            totalBytes: raw.totalBytes || 0
+          });
+        }
+      } catch {}
+    }
+    rebuilt.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return rebuilt;
+  } catch {
+    return [];
+  }
+}
+
+async function writeSnapshotIndex(snapDir, list) {
+  await fs.writeFile(path.join(snapDir, 'index.json'), JSON.stringify(list, null, 2), 'utf8');
+}
+
+async function readSnapshotRecord(snapDir, id) {
+  validSnapshotId(id);
+  const filePath = path.join(snapDir, `${id}.json`);
+  let stat;
+  try { stat = await fs.lstat(filePath); }
+  catch (error) {
+    if (error.code === 'ENOENT') fail(404, '快照不存在');
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) fail(400, '快照文件无效');
+  const real = await fs.realpath(filePath);
+  if (!inside(snapDir, real)) fail(400, '不能访问项目目录之外的文件');
+  let parsed;
+  try { parsed = JSON.parse(await fs.readFile(real, 'utf8')); }
+  catch { fail(400, '快照数据已损坏'); }
+  if (!parsed || typeof parsed.files !== 'object' || !parsed.files) fail(400, '快照数据格式无效');
+  return parsed;
+}
+
+async function listSnapshots() {
+  const snapDir = await safeSnapshotsDir({ create: false });
+  if (!snapDir) return [];
+  const list = await readSnapshotIndex(snapDir);
+  return list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+async function createSnapshot({ label = '', trigger = 'manual' } = {}) {
+  const root = currentProjectRoot();
+  const snapDir = await safeSnapshotsDir({ create: true });
+  const allFiles = (await listFiles(root, { fresh: true })).filter(f => f.type === 'text');
+  const priorityRank = f => {
+    const isRoot = !f.path.includes('/');
+    const ext = path.extname(f.path).toLowerCase();
+    if (isRoot && (ext === '.tex' || ext === '.bib')) return 0;
+    if (ext === '.bib' || ext === '.cls' || ext === '.sty') return 1;
+    if (isRoot) return 2;
+    return 3;
+  };
+  const picked = [...allFiles]
+    .sort((a, b) => priorityRank(a) - priorityRank(b) || a.path.localeCompare(b.path, 'zh-CN'))
+    .slice(0, SNAPSHOT_MAX_FILES);
+  const filesMap = {};
+  const hasher = crypto.createHash('sha256');
+  let totalBytes = 0;
+  for (const item of picked) {
+    const abs = path.join(root, item.path);
+    let lstat;
+    try { lstat = await fs.lstat(abs); } catch { continue; }
+    if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > SNAPSHOT_MAX_FILE_BYTES) continue;
+    if (totalBytes + lstat.size > SNAPSHOT_MAX_TOTAL_BYTES) break;
+    let content;
+    try { content = await fs.readFile(abs, 'utf8'); } catch { continue; }
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (totalBytes + bytes > SNAPSHOT_MAX_TOTAL_BYTES) break;
+    totalBytes += bytes;
+    filesMap[item.path] = content;
+    hasher.update(item.path);
+    hasher.update('\0');
+    hasher.update(content);
+    hasher.update('\0');
+  }
+  const hash = hasher.digest('hex').slice(0, 16);
+  const index = await readSnapshotIndex(snapDir);
+  const latest = index[0];
+  if (trigger !== 'manual' && latest && latest.hash === hash) {
+    return { created: false, deduplicated: true, snapshot: latest };
+  }
+  const now = Date.now();
+  const stamp = new Date(now).toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
+  const id = `snap-${stamp}-${crypto.randomBytes(3).toString('hex')}`;
+  const defaultLabel = trigger === 'compile' ? '编译前自动快照' : trigger === 'auto' ? '自动保护快照' : '手动快照';
+  const meta = {
+    id,
+    label: label || defaultLabel,
+    trigger,
+    createdAt: now,
+    hash,
+    fileCount: Object.keys(filesMap).length,
+    totalBytes
+  };
+  await fs.writeFile(path.join(snapDir, `${id}.json`), JSON.stringify({ ...meta, files: filesMap }), 'utf8');
+  const nextIndex = [meta, ...index.filter(x => x.id !== id)];
+
+  // Prune old snapshots beyond caps while preserving manual milestones first
+  const kept = [];
+  let autoCount = 0;
+  let manualCount = 0;
+  const toRemove = [];
+  for (const item of nextIndex) {
+    if (item.trigger === 'manual') {
+      if (manualCount < SNAPSHOT_MAX_MANUAL) { kept.push(item); manualCount++; }
+      else toRemove.push(item.id);
+    } else {
+      if (autoCount < SNAPSHOT_MAX_AUTO) { kept.push(item); autoCount++; }
+      else toRemove.push(item.id);
+    }
+  }
+  for (const oldId of toRemove) {
+    await fs.unlink(path.join(snapDir, `${oldId}.json`)).catch(() => {});
+  }
+  await writeSnapshotIndex(snapDir, kept);
+  return { created: true, deduplicated: false, snapshot: meta };
+}
+
+async function getSnapshotDetail(id) {
+  const root = currentProjectRoot();
+  const snapDir = await safeSnapshotsDir({ create: false });
+  if (!snapDir) fail(404, '快照不存在');
+  const record = await readSnapshotRecord(snapDir, id);
+  const currentList = (await listFiles(root, { fresh: true })).filter(f => f.type === 'text');
+  const currentPaths = new Set(currentList.map(f => f.path));
+  const snapPaths = Object.keys(record.files);
+  const allPaths = Array.from(new Set([...snapPaths, ...currentPaths])).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const files = [];
+  for (const fileRel of allPaths) {
+    const inSnap = Object.prototype.hasOwnProperty.call(record.files, fileRel);
+    const snapText = inSnap ? record.files[fileRel] : null;
+    let curText = null;
+    if (currentPaths.has(fileRel)) {
+      try {
+        const abs = path.join(root, fileRel);
+        const st = await fs.lstat(abs);
+        if (!st.isSymbolicLink() && st.isFile() && st.size <= SNAPSHOT_MAX_FILE_BYTES) {
+          curText = await fs.readFile(abs, 'utf8');
+        }
+      } catch {}
+    }
+    let status = 'same';
+    if (inSnap && curText === null) status = 'deleted-now';
+    else if (!inSnap && curText !== null) status = 'added-now';
+    else if (snapText !== curText) status = 'modified';
+    files.push({
+      path: fileRel,
+      status,
+      inSnapshot: inSnap,
+      existsNow: curText !== null,
+      snapBytes: snapText !== null ? Buffer.byteLength(snapText, 'utf8') : 0,
+      currentBytes: curText !== null ? Buffer.byteLength(curText, 'utf8') : 0
+    });
+  }
+  return {
+    snapshot: {
+      id: record.id,
+      label: record.label,
+      trigger: record.trigger,
+      createdAt: record.createdAt,
+      fileCount: record.fileCount,
+      totalBytes: record.totalBytes
+    },
+    files
+  };
+}
+
+async function getSnapshotFile(id, rawPath) {
+  const root = currentProjectRoot();
+  const rel = relativePath(rawPath);
+  const snapDir = await safeSnapshotsDir({ create: false });
+  if (!snapDir) fail(404, '快照不存在');
+  const record = await readSnapshotRecord(snapDir, id);
+  const existsInSnapshot = Object.prototype.hasOwnProperty.call(record.files, rel);
+  const snapshotContent = existsInSnapshot ? record.files[rel] : '';
+  let existsOnDisk = false;
+  let currentContent = '';
+  try {
+    const { absolute } = await projectFile(rel, { extensions: editableExtensions });
+    const st = await fs.lstat(absolute);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= SNAPSHOT_MAX_FILE_BYTES) {
+      currentContent = await fs.readFile(absolute, 'utf8');
+      existsOnDisk = true;
+    }
+  } catch {}
+  return { path: rel, snapshotContent, currentContent, existsInSnapshot, existsOnDisk };
+}
+
+async function restoreSnapshot(id, targetPath = null) {
+  const root = currentProjectRoot();
+  const snapDir = await safeSnapshotsDir({ create: false });
+  if (!snapDir) fail(404, '快照不存在');
+  const record = await readSnapshotRecord(snapDir, id);
+  const entriesToRestore = [];
+  if (targetPath) {
+    const rel = relativePath(targetPath);
+    if (!Object.prototype.hasOwnProperty.call(record.files, rel)) fail(404, '快照中不包含该文件');
+    entriesToRestore.push([rel, record.files[rel]]);
+  } else {
+    for (const [rel, content] of Object.entries(record.files)) {
+      if (typeof content !== 'string') continue;
+      entriesToRestore.push([relativePath(rel), content]);
+    }
+  }
+  if (!entriesToRestore.length) fail(400, '该快照没有可恢复的文件');
+
+  // Always take a safety backup before overwriting disk so restore is 100% reversible
+  const backup = await createSnapshot({ label: `恢复「${record.label || record.id}」前自动备份`, trigger: 'auto' });
+
+  const restoredFiles = [];
+  for (const [rel, content] of entriesToRestore) {
+    const { absolute } = await projectFile(rel, { create: true, extensions: editableExtensions });
+    let existingStat = null;
+    try { existingStat = await fs.lstat(absolute); } catch {}
+    if (existingStat?.isSymbolicLink()) fail(400, `不能覆盖符号链接文件：${rel}`);
+    await fs.writeFile(absolute, content, 'utf8');
+    restoredFiles.push(rel);
+  }
+  invalidateFileIndex();
+  referenceDiskCache.delete(root);
+  return { ok: true, restoredFiles, backupSnapshot: backup.snapshot };
+}
+
+async function deleteSnapshot(id) {
+  validSnapshotId(id);
+  const snapDir = await safeSnapshotsDir({ create: false });
+  if (!snapDir) fail(404, '快照不存在');
+  const filePath = path.join(snapDir, `${id}.json`);
+  let stat;
+  try { stat = await fs.lstat(filePath); }
+  catch (error) {
+    if (error.code === 'ENOENT') fail(404, '快照不存在');
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) fail(400, '快照文件无效');
+  await fs.unlink(filePath);
+  const next = (await readSnapshotIndex(snapDir)).filter(item => item.id !== id);
+  await writeSnapshotIndex(snapDir, next);
+  return { ok: true, id };
+}
+
+// =========================================================================
+// Cross-File Atomic Symbol Refactor (\label / \cite)
+// =========================================================================
+function replaceKeyList(rawList, fromKey, toKey) {
+  let count = 0;
+  const replaced = rawList.split(',').map(part => {
+    const match = part.match(/^(\s*)(.*?)(\s*)$/);
+    if (!match) return part;
+    if (match[2] === fromKey) {
+      count++;
+      return `${match[1]}${toKey}${match[3]}`;
+    }
+    return part;
+  }).join(',');
+  return { replaced, count };
+}
+
+function splitCodeAndComment(line) {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '\\') { i++; continue; }
+    if (line[i] === '%') return [line.slice(0, i), line.slice(i)];
+  }
+  return [line, ''];
+}
+
+function refactorLine(line, kind, fromKey, toKey, isBib) {
+  const [code, comment] = splitCodeAndComment(line);
+  let count = 0;
+  let nextCode = code;
+  if (kind === 'label' && !isBib) {
+    nextCode = nextCode.replace(/(\\(?:label|ref|eqref|autoref|pageref|cref|Cref|nameref)\*?\s*\{)([^}]+)(\})/g, (m, open, inner, close) => {
+      const r = replaceKeyList(inner, fromKey, toKey);
+      count += r.count;
+      return `${open}${r.replaced}${close}`;
+    });
+  } else if (kind === 'cite') {
+    if (isBib) {
+      nextCode = nextCode.replace(/^(\s*@[a-zA-Z]+\s*\{\s*)([^,\s}]+)(\s*,)/, (m, open, key, close) => {
+        if (key === fromKey) { count++; return `${open}${toKey}${close}`; }
+        return m;
+      });
+    } else {
+      nextCode = nextCode.replace(/(\\cite[a-zA-Z*]*(?:\s*\[[^\]]*\])*\{)([^}]+)(\})/g, (m, open, inner, close) => {
+        const r = replaceKeyList(inner, fromKey, toKey);
+        count += r.count;
+        return `${open}${r.replaced}${close}`;
+      });
+    }
+  }
+  return { line: nextCode + comment, count };
+}
+
+async function refactorRenameSymbol(input = {}) {
+  const root = currentProjectRoot();
+  const kind = input.kind === 'cite' ? 'cite' : input.kind === 'label' ? 'label' : null;
+  if (!kind) fail(400, '重命名类型必须是 label 或 cite');
+  const fromKey = typeof input.fromKey === 'string' ? input.fromKey.trim() : '';
+  const toKey = typeof input.toKey === 'string' ? input.toKey.trim() : '';
+  const dryRun = Boolean(input.dryRun);
+  if (!fromKey || !toKey) fail(400, '原名称与新名称不能为空');
+  if (fromKey.length > 160 || toKey.length > 160) fail(400, '名称过长');
+  if (/[{},%\r\n\t]/.test(fromKey) || /[{},%\r\n\t]/.test(toKey)) fail(400, '名称不能包含花括号、逗号、百分号或换行');
+  if (fromKey === toKey) fail(400, '新名称与原名称相同');
+  if (!dryRun && compileJob) fail(409, '编译正在进行，请稍候再重命名');
+
+  const files = (await listFiles(root, { fresh: true })).filter(f => {
+    if (f.type !== 'text') return false;
+    const ext = path.extname(f.path).toLowerCase();
+    return kind === 'cite' ? (ext === '.tex' || ext === '.bib') : ext === '.tex';
+  }).slice(0, 500);
+
+  const plannedWrites = [];
+  const filesAffected = [];
+  let totalReplacements = 0;
+  let toKeyExists = false;
+
+  for (const item of files) {
+    const abs = path.join(root, item.path);
+    let st;
+    try { st = await fs.lstat(abs); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024) continue;
+    const real = await fs.realpath(abs).catch(() => null);
+    if (!real || !inside(root, real)) continue;
+    let content;
+    try { content = await fs.readFile(real, 'utf8'); } catch { continue; }
+    const isBib = item.path.toLowerCase().endsWith('.bib');
+    const eol = content.includes('\r\n') ? '\r\n' : '\n';
+    const lines = content.split(/\r?\n/);
+    let fileCount = 0;
+    const previewLines = [];
+    const nextLines = lines.map((rawLine, idx) => {
+      if (!toKeyExists) {
+        const [code] = splitCodeAndComment(rawLine);
+        if (kind === 'label' && !isBib && code.includes(`\\label{${toKey}}`)) toKeyExists = true;
+        if (kind === 'cite' && isBib && new RegExp(`^\\s*@[a-zA-Z]+\\s*\\{\\s*${toKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*,`).test(code)) toKeyExists = true;
+      }
+      const res = refactorLine(rawLine, kind, fromKey, toKey, isBib);
+      if (res.count > 0) {
+        fileCount += res.count;
+        if (previewLines.length < 6) {
+          previewLines.push({ line: idx + 1, before: rawLine.trim().slice(0, 140), after: res.line.trim().slice(0, 140) });
+        }
+      }
+      return res.line;
+    });
+    if (fileCount > 0) {
+      totalReplacements += fileCount;
+      filesAffected.push({ path: item.path, count: fileCount, previewLines });
+      plannedWrites.push({ path: item.path, real, nextContent: nextLines.join(eol) });
+    }
+  }
+
+  const conflictWarning = toKeyExists ? `项目中已存在名为「${toKey}」的定义，重命名可能会产生重复定义` : null;
+  if (dryRun) {
+    return { dryRun: true, kind, fromKey, toKey, totalReplacements, filesAffected, conflictWarning };
+  }
+  if (!plannedWrites.length) {
+    return { ok: true, kind, fromKey, toKey, totalReplacements: 0, modifiedFiles: [], conflictWarning };
+  }
+
+  // Create automatic safety snapshot before multi-file rewrite
+  await createSnapshot({ label: `重命名 ${fromKey} → ${toKey} 前备份`, trigger: 'auto' }).catch(() => {});
+  for (const job of plannedWrites) {
+    await fs.writeFile(job.real, job.nextContent, 'utf8');
+  }
+  invalidateFileIndex();
+  referenceDiskCache.delete(root);
+  return {
+    ok: true,
+    kind,
+    fromKey,
+    toKey,
+    totalReplacements,
+    modifiedFiles: plannedWrites.map(w => w.path),
+    conflictWarning
+  };
+}
+
+// =========================================================================
+// Academic Submission Export (Flatten .tex & Pure-Node UTF-8 ZIP Bundle)
+// =========================================================================
+function stripTexComments(text) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*%!\s*TEX/i.test(line)) { out.push(line); continue; }
+    if (/^\s*%/.test(line)) continue;
+    const [code] = splitCodeAndComment(line);
+    out.push(code.replace(/\s+$/, ''));
+  }
+  return out.join('\n');
+}
+
+async function flattenTexProject(rawRootFile, { stripComments = false } = {}) {
+  const root = currentProjectRoot();
+  const { rel: rootRel } = await projectFile(rawRootFile, { extensions: new Set(['.tex']) });
+  const knownTex = new Set((await listFiles(root, { fresh: true })).filter(f => f.path.endsWith('.tex')).map(f => f.path));
+  const mergedSet = new Set([rootRel]);
+  const MAX_OUT = 8 * 1024 * 1024;
+  let totalLen = 0;
+
+  const resolveChild = (rawTarget, fromFile) => {
+    const cleaned = normalizeReferenceName(rawTarget);
+    if (!cleaned) return null;
+    const baseDir = path.posix.dirname(fromFile);
+    const candidates = [
+      cleaned,
+      `${cleaned}.tex`,
+      ...(baseDir && baseDir !== '.' ? [path.posix.normalize(`${baseDir}/${cleaned}`), path.posix.normalize(`${baseDir}/${cleaned}.tex`)] : [])
+    ];
+    for (const c of candidates) {
+      if (knownTex.has(c)) return c;
+    }
+    return null;
+  };
+
+  const expand = async (fileRel, stack) => {
+    if (stack.has(fileRel) || stack.size > 12) {
+      return `% [跳过循环引用：${fileRel}]`;
+    }
+    const { absolute } = await projectFile(fileRel, { extensions: new Set(['.tex']) });
+    const st = await fs.lstat(absolute);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 4 * 1024 * 1024) {
+      return `% [跳过不支持的文件：${fileRel}]`;
+    }
+    const content = await fs.readFile(absolute, 'utf8');
+    const nextStack = new Set(stack);
+    nextStack.add(fileRel);
+    const lines = content.split(/\r?\n/);
+    const outLines = [];
+    for (const line of lines) {
+      const [code] = splitCodeAndComment(line);
+      const match = code.match(/^\s*\\(input|include)\{([^}]+)\}\s*$/);
+      if (match) {
+        const cmd = match[1];
+        const childRel = resolveChild(match[2].trim(), fileRel);
+        if (childRel) {
+          mergedSet.add(childRel);
+          const body = await expand(childRel, nextStack);
+          totalLen += body.length;
+          if (totalLen > MAX_OUT) fail(413, '合并后的文档超过 8MB 上限');
+          if (cmd === 'include') outLines.push('\\clearpage');
+          outLines.push(`% >>> begin ${childRel}`);
+          outLines.push(body);
+          outLines.push(`% <<< end ${childRel}`);
+          if (cmd === 'include') outLines.push('\\clearpage');
+          continue;
+        }
+      }
+      totalLen += line.length + 1;
+      if (totalLen > MAX_OUT) fail(413, '合并后的文档超过 8MB 上限');
+      outLines.push(line);
+    }
+    return outLines.join('\n');
+  };
+
+  let merged = await expand(rootRel, new Set());
+  if (stripComments) merged = stripTexComments(merged);
+  return {
+    ok: true,
+    rootFile: rootRel,
+    content: merged,
+    filesMerged: Array.from(mergedSet),
+    lineCount: merged.split('\n').length,
+    bytes: Buffer.byteLength(merged, 'utf8')
+  };
+}
+
+// Pure-Node PKZIP 2.0 archive generator with UTF-8 filename flag (bit 11 = 0x0800)
+const crc32Table = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = crc32Table[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildZipBuffer(entries) {
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = ((now.getHours() & 0x1F) << 11) | ((now.getMinutes() & 0x3F) << 5) | ((now.getSeconds() >> 1) & 0x1F);
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7F) << 9) | (((now.getMonth() + 1) & 0x0F) << 5) | (now.getDate() & 0x1F);
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const raw = entry.data;
+    const checksum = crc32(raw);
+    const deflated = zlib.deflateRawSync(raw, { level: 6 });
+    const useDeflate = deflated.length < raw.length;
+    const method = useDeflate ? 8 : 0;
+    const compressed = useDeflate ? deflated : raw;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034B50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    localChunks.push(local, nameBuf, compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014B50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralChunks.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + compressed.length;
+  }
+
+  const centralSize = centralChunks.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054B50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, ...centralChunks, eocd]);
+}
+
+async function buildProjectSubmissionZip({ rootFile = '', includePdf = true } = {}) {
+  const root = currentProjectRoot();
+  const files = await listFiles(root, { fresh: true });
+  const entries = [];
+  const addedNames = new Set();
+  const MAX_ZIP_BYTES = 40 * 1024 * 1024;
+  let totalBytes = 0;
+
+  for (const item of files) {
+    const abs = path.join(root, item.path);
+    let st;
+    try { st = await fs.lstat(abs); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    const real = await fs.realpath(abs).catch(() => null);
+    if (!real || !inside(root, real)) continue;
+    if (totalBytes + st.size > MAX_ZIP_BYTES) fail(413, '项目文件总大小超过 40MB 打包上限');
+    const data = await fs.readFile(real);
+    totalBytes += data.length;
+    entries.push({ name: item.path, data });
+    addedNames.add(item.path);
+  }
+
+  if (includePdf && rootFile) {
+    try {
+      const { rel } = await projectFile(rootFile, { extensions: new Set(['.tex']) });
+      const pdfName = `${path.basename(rel, '.tex')}.pdf`;
+      const buildId = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 12);
+      const outDir = await buildSubdirForRead(buildId);
+      const pdfPath = path.join(outDir, pdfName);
+      const realPdf = await fs.realpath(pdfPath);
+      if (inside(root, realPdf) && !addedNames.has(pdfName)) {
+        const st = await fs.stat(realPdf);
+        if (st.isFile() && totalBytes + st.size <= MAX_ZIP_BYTES) {
+          entries.push({ name: pdfName, data: await fs.readFile(realPdf) });
+        }
+      }
+    } catch {}
+  }
+
+  if (!entries.length) fail(400, '项目里没有可打包的文件');
+  const folderName = path.basename(root).replace(/[^a-zA-Z0-9_\u4e00-\u9fff-]+/g, '-') || 'latex-project';
+  return {
+    buffer: buildZipBuffer(entries),
+    filename: `${folderName}-submission.zip`,
+    fileCount: entries.length
+  };
+}
+
+// =========================================================================
+// DOI / arXiv One-Click BibTeX Fetcher (Strict Allowlist — Zero SSRF)
+// =========================================================================
+function xmlText(xml, tag) {
+  const m = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+  return m ? m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : '';
+}
+
+async function fetchBibtexFromIdentifier(rawQuery) {
+  if (typeof rawQuery !== 'string' || !rawQuery.trim()) {
+    fail(400, '请输入有效的 DOI（如 10.1145/...）或 arXiv 编号/链接（如 1706.03762）');
+  }
+  const q = rawQuery.trim();
+  if (q.length > 300) fail(400, 'DOI 或 arXiv 编号过长');
+
+  // 1. Strict DOI match
+  const doiMatch = q.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)/i);
+  if (doiMatch) {
+    const doi = doiMatch[1].replace(/[.,;)]+$/, '');
+    const targetUrl = `https://doi.org/${encodeURIComponent(doi)}`;
+    let response;
+    try {
+      response = await fetch(targetUrl, {
+        headers: { Accept: 'application/x-bibtex; charset=utf-8', 'User-Agent': 'Yantai-LaTeX-Workbench/1.0' },
+        signal: AbortSignal.timeout(8_000)
+      });
+    } catch {
+      fail(502, '无法连接 doi.org（请检查本机网络或手动粘贴 BibTeX）');
+    }
+    if (!response.ok) fail(response.status === 404 ? 404 : 502, response.status === 404 ? `未找到 DOI：${doi}` : 'doi.org 暂时无法响应');
+    const bibtex = (await response.text()).trim();
+    if (!bibtex.startsWith('@')) fail(502, '未能从 DOI 解析出标准 BibTeX');
+    return { ok: true, source: 'doi', identifier: doi, bibtex };
+  }
+
+  // 2. Strict arXiv match (either explicit arxiv.org / arXiv: prefix or canonical YYMM.NNNNN)
+  const arxivMatch = q.match(/(?:https?:\/\/arxiv\.org\/(?:abs|pdf)\/|arxiv:\s*)(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)/i)
+    || q.match(/^(\d{4}\.\d{4,5}(?:v\d+)?)$/);
+  if (arxivMatch) {
+    const id = arxivMatch[1].replace(/\.pdf$/i, '');
+    const targetUrl = `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(id)}`;
+    let response;
+    try {
+      response = await fetch(targetUrl, {
+        headers: { 'User-Agent': 'Yantai-LaTeX-Workbench/1.0' },
+        signal: AbortSignal.timeout(8_000)
+      });
+    } catch {
+      fail(502, '无法连接 arXiv 接口（请检查本机网络或手动粘贴 BibTeX）');
+    }
+    if (!response.ok) fail(502, 'arXiv 接口暂时无法响应');
+    const xml = await response.text();
+    const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i);
+    if (!entryMatch) fail(404, `未找到 arXiv 论文：${id}`);
+    const entry = entryMatch[1];
+    const title = xmlText(entry, 'title');
+    if (!title || /^Error$/i.test(title)) fail(404, `未找到 arXiv 论文：${id}`);
+    const authors = [...entry.matchAll(/<author>\s*<name>([\s\S]*?)<\/name>\s*<\/author>/gi)]
+      .map(m => m[1].replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const published = xmlText(entry, 'published');
+    const year = (published.match(/^(\d{4})/)?.[1]) || String(new Date().getFullYear());
+    const primaryCat = entry.match(/primary_category[^>]*term="([^"]+)"/i)?.[1] || '';
+    const firstSurname = (authors[0]?.split(/\s+/).at(-1) || 'arxiv').toLowerCase().replace(/[^a-z0-9]/g, '') || 'arxiv';
+    const firstWord = (title.split(/\s+/).find(w => w.replace(/[^a-zA-Z]/g, '').length >= 4) || 'paper').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const key = `${firstSurname}${year}${firstWord}`;
+    const cleanId = id.replace(/v\d+$/i, '');
+    const bibtex = [
+      `@article{${key},`,
+      `  title   = {${title}},`,
+      ...(authors.length ? [`  author  = {${authors.join(' and ')}},`] : []),
+      `  journal = {arXiv preprint arXiv:${cleanId}},`,
+      `  year    = {${year}},`,
+      `  eprint  = {${cleanId}},`,
+      `  archivePrefix = {arXiv},`,
+      ...(primaryCat ? [`  primaryClass  = {${primaryCat}},`] : []),
+      `  url     = {https://arxiv.org/abs/${cleanId}}`,
+      `}`
+    ].join('\n');
+    return { ok: true, source: 'arxiv', identifier: cleanId, bibtex };
+  }
+
+  fail(400, '请输入有效的 DOI（如 10.1145/...）或 arXiv 编号/链接（如 1706.03762）');
+}
 
 // A read-only view of a build directory: unlike `safeBuildSubdir` it never creates anything, but it refuses a
 // symlinked `.latex-tools/build` so a fake build root cannot point the reader outside the project.
@@ -1842,7 +3255,7 @@ async function serveStatic(req, res, url) {
   const requested = path.resolve(distRoot, '.' + pathname);
   if (!inside(distRoot, requested)) fail(403, '禁止访问');
   const target = pathname === '/' ? path.join(distRoot, 'index.html') : requested;
-  const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.map': 'application/json' }[path.extname(target).toLowerCase()] || 'application/octet-stream';
+  const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.map': 'application/json' }[path.extname(target).toLowerCase()] || 'application/octet-stream';
   const stat = await fs.stat(target);
   if (!stat.isFile()) fail(404, '页面不存在');
   await sendFile(req, res, target, { contentType: mime, stat });

@@ -266,18 +266,22 @@ async function main(onPort) {
 
   // 编辑器停在「研究设计」那一节：正文有公式，看着像在写论文
   await js(`(function(){
-    var row = Array.from(document.querySelectorAll('.tree-file-row')).find(function (r) { return (r.dataset.path || '').endsWith('method.tex'); });
-    if (row) row.click();
-    return Boolean(row);
+    var btn = Array.from(document.querySelectorAll('.tree-file')).find(function (r) { return (r.dataset.path || '').endsWith('method.tex'); });
+    if (btn) btn.click();
+    return Boolean(btn);
   })()`);
   await probe(`document.querySelector('#fileTab') && document.querySelector('#fileTab').textContent.includes('method.tex')`, 15000);
+  // 把光标停在回归方程所在行（第 8 行），展示实时 KaTeX 公式预览条、章节面包屑与环境配对高亮
   await js(`(function(){
-    var view = document.querySelector('.cm-content');
-    if (view) view.scrollIntoView();
-    var scroller = document.querySelector('.cm-scroller');
-    if (scroller) scroller.scrollTop = Math.round(scroller.scrollHeight * 0.18);
+    document.querySelector('#commandPaletteBtn').click();
+    var i = document.querySelector('#quickOpenInput');
+    i.value = ':8';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`);
+  await sleep(150);
+  await js(`(function(){ var first = document.querySelector('#quickOpenResults .quick-open-item'); if (first) first.click(); return true; })()`);
+  await probe(`!document.querySelector('#liveMathBar').hidden && Boolean(document.querySelector('#liveMathRender .katex'))`, 10000);
   await sleep(600);
   // 等提示条自己消失再截：不然 README 里永远糊着一块「编译完成」，每次生成的位置还不一样
   await probe(`(function(){ var t = document.querySelector('#toast'); return !t || !t.classList.contains('visible'); })()`, 8000);

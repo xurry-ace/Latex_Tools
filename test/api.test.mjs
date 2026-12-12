@@ -783,6 +783,33 @@ describe('search and references', () => {
     });
   });
 
+  test('synctex keeps document-order ties and refreshes a replaced map with the same size and timestamp', async () => {
+    await withFixture({ files: { 'main.tex': mainTex } }, async ({ server, project }) => {
+      const id = crypto.createHash('sha256').update('main.tex').digest('hex').slice(0, 12);
+      const dir = path.join(project, '.latex-tools', 'build', id);
+      const map = path.join(dir, 'main.synctex.gz');
+      await fs.mkdir(dir, { recursive: true });
+      const writeMap = async page => {
+        const lines = ['Input:1:main.tex', '{' + page, 'x1,9:0,0', '(1,11:0,0:2000000,600000,0',
+          '(1,9:0,0:2000000,600000,0', '}', '{5', '(1,10:0,0:2000000,20000000,0', '}'];
+        const bytes = zlib.gzipSync(lines.join('\n'), { level: 0 });
+        await fs.writeFile(map + '.tmp', bytes);
+        await fs.utimes(map + '.tmp', 1700000000, 1700000000);
+        await fs.rename(map + '.tmp', map);
+      };
+      const lookup = async line => (await server.api('/api/synctex/forward', 'POST',
+        { rootFile: 'main.tex', file: 'main.tex', line })).data;
+      await writeMap(2);
+      const tie = await lookup(10);
+      assert.equal(tie.line, 11, 'first preferred box wins an equal-distance tie, ignoring the tall box');
+      assert.equal(tie.page, 2);
+      assert.equal((await lookup(91)).line, 11);
+      assert.deepEqual(await lookup(92), { found: false });
+      await writeMap(3);
+      assert.equal((await lookup(10)).page, 3, 'jump must follow the replacement PDF map');
+    });
+  });
+
   test('synctex endpoints degrade without a build and clamp coordinates', async () => {
     await withFixture({ files: { 'main.tex': mainTex } }, async ({ server }) => {
       const forward = await server.api('/api/synctex/forward', 'POST', { rootFile: 'main.tex', file: 'main.tex', line: 12 });
@@ -840,6 +867,26 @@ describe('search and references', () => {
 });
 
 describe('templates', () => {
+  test('first paper turns plain text into editable LaTeX and never overwrites an existing draft', async () => {
+    await withFixture({}, async ({ server, project }) => {
+      const draft = { kind: 'first-paper', projectRoot: (await fs.realpath(project)), title: 'A & B', author: '',
+        paragraph: '完成 20%：x_1、$5、#1。\r\n\r\n' + String.raw`{样本} C:\data ^ ~` };
+      const post = body => server.api('/api/template', 'POST', body);
+      assert.equal((await post({ ...draft, projectRoot: '/some-other-project' })).status, 409);
+      assert.equal((await post({ ...draft, title: '   ' })).status, 400);
+      assert.equal((await post({ ...draft, paragraph: '' })).status, 400);
+      assert.deepEqual(await fs.readdir(project), []);
+      const created = await post(draft);
+      assert.equal(created.status, 201);
+      const source = await fs.readFile(path.join(project, created.data.main), 'utf8');
+      assert.ok(source.includes(String.raw`\title{A \& B}`));
+      assert.ok(source.includes(String.raw`完成 20\%：x\_1、\$5、\#1。`));
+      assert.ok(source.includes('\n\n' + String.raw`\{样本\} C:\textbackslash{}data \textasciicircum{} \textasciitilde{}`));
+      assert.equal((await post({ ...draft, title: '换个题目' })).status, 409);
+      assert.equal(await fs.readFile(path.join(project, created.data.main), 'utf8'), source);
+    });
+  });
+
   test('template endpoint rejects unknown and inherited kinds', async () => {
     await withFixture({}, async ({ server, project }) => {
       for (const kind of ['constructor', '__proto__', 'toString', 'nope', '', 42]) {
@@ -1061,18 +1108,18 @@ exit 1
 
   test('cancelled compile reports no outputs', async () => {
     const engine = fakeEngine(`
+trap 'echo INT >> "$YANTAI_ENGINE_SIGNALS"; exit 130' INT
 printf '%%PDF-1.4 half written by the cancelled run' > "$outdir/$stem.pdf"
 printf 'synctex' | gzip > "$outdir/$stem.synctex.gz"
 printf 'partial log\\n' > "$outdir/$stem.log"
 echo "$$" > "$YANTAI_ENGINE_PID"
-trap 'echo INT >> "$YANTAI_ENGINE_SIGNALS"; exit 130' INT
 sleep 30
 `);
     const fixture = await createFixture({ files: { 'main.tex': mainTex }, engine });
     try {
       const running = fixture.server.api('/api/compile', 'POST', { rootFile: 'main.tex', token: 'tok-cancel' });
       const buildDir = fixture.buildDirOf('main.tex');
-      await waitFor(async () => exists(path.join(buildDir, 'main.pdf')), 8_000, 'the engine wrote its artefacts');
+      await waitFor(async () => (await exists(path.join(buildDir, 'main.pdf'))) && (await exists(fixture.enginePids)), 8_000, 'the engine wrote its artefacts');
       const cancel = await fixture.server.api('/api/compile/cancel', 'POST', { token: 'tok-cancel' });
       assert.deepEqual(cancel.data, { ok: true, cancelled: true });
 
@@ -1479,5 +1526,401 @@ exit 1
     } finally {
       await fixture.close();
     }
+  });
+});
+
+describe('/api/references fingerprint cache and usage diagnostics', () => {
+  test('reuses per-file mtimeNs-size cache without polluting disk entries from unsaved active buffers', async () => {
+    const fixture = await createFixture({
+      files: {
+        'main.tex': [
+          '\\documentclass{article}',
+          '\\begin{document}',
+          '\\section{Intro}\\label{sec:intro}',
+          'See \\ref{sec:intro}, \\eqref{eq:loss}, and \\citep{vaswani2017,he2016}.',
+          '\\input{sections/method}',
+          '\\bibliography{references}',
+          '\\end{document}'
+        ].join('\n'),
+        'sections/method.tex': [
+          '\\section{Method}\\label{sec:method}',
+          '\\begin{equation}L = x^2 \\label{eq:loss}\\end{equation}',
+          '\\cite{vaswani2017} and \\cref{sec:method}'
+        ].join('\n'),
+        'references.bib': [
+          '@article{vaswani2017, title={Attention Is All You Need}, author={Vaswani}, year={2017}}',
+          '@inproceedings{he2016, title={Deep Residual Learning}, author={He}, year={2016}}',
+          '@book{unused2020, title={Unused Reference}, author={Anon}, year={2020}}'
+        ].join('\n')
+      }
+    });
+    try {
+      const cold = await fixture.server.api('/api/references', 'POST', { rootFile: 'main.tex' });
+      assert.equal(cold.status, 200);
+      assert.equal(cold.data.cacheHits, 0, 'first scan parses all three files from disk');
+      assert.equal(cold.data.uncitedCount, 1, 'unused2020 has zero citations');
+      assert.equal(cold.data.duplicateLabelCount, 0, 'no duplicate labels on disk');
+
+      const byKey = Object.fromEntries(cold.data.bib.map(item => [item.key, item]));
+      assert.equal(byKey.vaswani2017.citeCount, 2, 'cited in both main.tex and sections/method.tex');
+      assert.equal(byKey.he2016.citeCount, 1, 'cited once inside multi-key \\citep');
+      assert.equal(byKey.unused2020.citeCount, 0, 'uncited bib item');
+
+      const labelByKey = Object.fromEntries(cold.data.labels.map(item => [item.key, item]));
+      assert.equal(labelByKey['sec:intro'].refCount, 1);
+      assert.equal(labelByKey['eq:loss'].refCount, 1);
+      assert.equal(labelByKey['sec:method'].refCount, 1);
+      assert.equal(labelByKey['eq:loss'].duplicate, false);
+
+      // Warm scan with zero disk edits reuses all three cached file summaries.
+      const warm = await fixture.server.api('/api/references', 'POST', { rootFile: 'main.tex' });
+      assert.equal(warm.status, 200);
+      assert.equal(warm.data.cacheHits, 3, 'unchanged .tex and .bib files hit the fingerprint cache');
+
+      // Unsaved dirty buffer introduces a duplicate \label{eq:loss} and cites unused2020 in memory.
+      const dirty = await fixture.server.api('/api/references', 'POST', {
+        rootFile: 'main.tex',
+        active: [{
+          path: 'sections/method.tex',
+          content: [
+            '\\section{Method}\\label{sec:method}',
+            '\\begin{equation}L = x^2 \\label{eq:loss}\\end{equation}',
+            '\\begin{equation}L_2 = y^2 \\label{eq:loss}\\end{equation}',
+            '\\cite{vaswani2017,unused2020}'
+          ].join('\n')
+        }]
+      });
+      assert.equal(dirty.status, 200);
+      assert.equal(dirty.data.cacheHits, 2, 'main.tex and references.bib still hit cache while active buffer is reparsed');
+      assert.equal(dirty.data.uncitedCount, 0, 'unused2020 is now cited in the unsaved buffer');
+      assert.equal(dirty.data.duplicateLabelCount, 2, 'both definitions of eq:loss are flagged duplicate');
+      assert.ok(dirty.data.labels.filter(l => l.key === 'eq:loss').every(l => l.duplicate === true));
+
+      // Dropping the unsaved buffer falls cleanly back to the unpolluted disk cache.
+      const reverted = await fixture.server.api('/api/references', 'POST', { rootFile: 'main.tex' });
+      assert.equal(reverted.status, 200);
+      assert.equal(reverted.data.cacheHits, 3);
+      assert.equal(reverted.data.duplicateLabelCount, 0);
+      assert.equal(reverted.data.uncitedCount, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('references return label snippets, bib venue and pre-compile paper health diagnostics', async () => {
+    const fixture = await createFixture({
+      files: {
+        'main.tex': [
+          '\\documentclass{article}',
+          '\\begin{document}',
+          '\\section{Intro}\\label{sec:intro}',
+          '% TODO 补充实验数据',
+          'See \\ref{sec:intro}, \\ref{fig:ghost}, \\cite{vaswani2017}, \\cite{missing2025}.',
+          '\\includegraphics{figures/missing.png}',
+          '\\input{sections/missing_chap}',
+          '\\begin{equation}',
+          '  Y_{it} = \\alpha + \\beta X_{it}',
+          '  \\label{eq:panel}',
+          '\\end{equation}',
+          '\\end{document}'
+        ].join('\n'),
+        'references.bib': '@article{vaswani2017,\n  title={Attention Is All You Need},\n  author={Vaswani},\n  journal={NeurIPS},\n  year={2017}\n}\n'
+      },
+      images: { 'ok.png': pngBytes }
+    });
+    try {
+      const refs = await fixture.server.api('/api/references', 'POST', { rootFile: 'main.tex' });
+      assert.equal(refs.status, 200);
+      assert.equal(refs.data.bib[0].venue, 'NeurIPS');
+      const eqLabel = refs.data.labels.find(l => l.key === 'eq:panel');
+      assert.ok(eqLabel?.snippet?.includes('Y_{it}'), `label snippet carries equation context: ${eqLabel?.snippet}`);
+
+      const health = refs.data.health;
+      assert.equal(health.hasBib, true);
+      assert.deepEqual(health.undefinedCites.map(x => x.key), ['missing2025']);
+      assert.deepEqual(health.undefinedRefs.map(x => x.key), ['fig:ghost']);
+      assert.deepEqual(health.missingImages.map(x => x.target), ['figures/missing.png']);
+      assert.deepEqual(health.missingInputs.map(x => x.target), ['sections/missing_chap']);
+      assert.equal(health.todos.length, 1);
+      assert.match(health.todos[0].text, /TODO 补充实验数据/);
+      assert.equal(health.issueCount, 4);
+    } finally {
+      await fixture.close();
+    }
+  });
+});
+
+describe('file management and pdf info endpoints', () => {
+  test('pdf/info restores existing builds and refuses symlinked build directories', async () => {
+    const engine = fakeEngine(`
+printf '%%PDF-1.4 restored-pdf' > "$outdir/$stem.pdf"
+printf 'synctex' | gzip > "$outdir/$stem.synctex.gz"
+exit 0
+`);
+    await withFixture({ files: { 'main.tex': mainTex }, engine }, async ({ server, project, sandbox }) => {
+      const before = await server.api('/api/pdf/info?rootFile=main.tex');
+      assert.equal(before.status, 200);
+      assert.equal(before.data.available, false);
+      assert.equal(before.data.pdfUrl, null);
+
+      const compiled = await server.api('/api/compile', 'POST', { rootFile: 'main.tex' });
+      assert.equal(compiled.data.ok, true);
+
+      const afterBuild = await server.api('/api/pdf/info?rootFile=main.tex');
+      assert.equal(afterBuild.status, 200);
+      assert.equal(afterBuild.data.available, true);
+      assert.equal(afterBuild.data.synctexAvailable, true);
+      assert.equal(afterBuild.data.pdfFingerprint, compiled.data.pdfFingerprint);
+      assert.ok(afterBuild.data.pdfUrl.startsWith('/api/pdf?rootFile=main.tex&v='));
+      assert.ok(afterBuild.data.size > 0);
+
+      // Symlinked build directory must still be blocked with 400 (never silently swallowed).
+      await fs.rm(path.join(project, '.latex-tools', 'build'), { recursive: true, force: true });
+      const external = path.join(sandbox, 'ext-build');
+      await fs.mkdir(external, { recursive: true });
+      await fs.symlink(external, path.join(project, '.latex-tools', 'build'));
+      const blocked = await server.api('/api/pdf/info?rootFile=main.tex');
+      assert.equal(blocked.status, 400);
+    });
+  });
+
+  test('file rename and delete stay inside project, block symlinks and respect compile lock', async () => {
+    const engine = fakeEngine('sleep 30');
+    await withFixture({
+      files: { 'main.tex': mainTex, 'draft.tex': '\\section{Old}\\label{sec:old}\n' },
+      images: { 'shot.png': pngBytes },
+      engine
+    }, async ({ server, project, sandbox }) => {
+      // Rename text file into a new nested folder
+      const moved = await server.api('/api/file/rename', 'POST', { from: 'draft.tex', to: 'chapters/intro.tex' });
+      assert.equal(moved.status, 200);
+      assert.equal(moved.data.to, 'chapters/intro.tex');
+      assert.equal(await exists(path.join(project, 'draft.tex')), false);
+      assert.equal(await exists(path.join(project, 'chapters/intro.tex')), true);
+
+      // Rename collision refused with 409
+      const clash = await server.api('/api/file/rename', 'POST', { from: 'chapters/intro.tex', to: 'main.tex' });
+      assert.equal(clash.status, 409);
+
+      // Category switch (.png -> .tex) and traversal refused with 400
+      assert.equal((await server.api('/api/file/rename', 'POST', { from: 'figures/shot.png', to: 'figures/shot.tex' })).status, 400);
+      assert.equal((await server.api('/api/file/rename', 'POST', { from: 'chapters/intro.tex', to: '../escape.tex' })).status, 400);
+
+      // Symlinks cannot be renamed or deleted
+      const outside = path.join(sandbox, 'outside.tex');
+      await fs.writeFile(outside, 'secret');
+      await fs.symlink(outside, path.join(project, 'sym.tex'));
+      assert.equal((await server.api('/api/file/rename', 'POST', { from: 'sym.tex', to: 'renamed.tex' })).status, 400);
+      assert.equal((await server.api('/api/file?path=sym.tex', 'DELETE')).status, 400);
+      assert.equal(await exists(outside), true);
+
+      // While compiling, rename and delete must both be refused with 409
+      const running = server.api('/api/compile', 'POST', { rootFile: 'main.tex', token: 'tok-file-lock' });
+      await waitFor(async () => (await engineCalls(path.join(sandbox, 'engine.log'))).length >= 1, 8_000, 'engine started');
+      assert.equal((await server.api('/api/file/rename', 'POST', { from: 'chapters/intro.tex', to: 'chapters/locked.tex' })).status, 409);
+      assert.equal((await server.api('/api/file?path=chapters%2Fintro.tex', 'DELETE')).status, 409);
+      await server.api('/api/compile/cancel', 'POST', { token: 'tok-file-lock' });
+      await running;
+
+      // After compile ends, delete succeeds for both text and image files
+      const deletedTex = await server.api('/api/file?path=chapters%2Fintro.tex', 'DELETE');
+      assert.equal(deletedTex.status, 200);
+      assert.equal(await exists(path.join(project, 'chapters/intro.tex')), false);
+      const deletedImg = await server.api('/api/file?path=figures%2Fshot.png', 'DELETE');
+      assert.equal(deletedImg.status, 200);
+      assert.equal(await exists(path.join(project, 'figures/shot.png')), false);
+    });
+  });
+});
+
+describe('100x studio endpoints: snapshots, symbol refactor, submission export, macros & DOI validation', () => {
+  test('snapshots lifecycle: create, deduplicate, diff detail, restore with auto-backup, delete and symlink/compile guards', async () => {
+    const engine = fakeEngine('sleep 30');
+    await withFixture({
+      files: {
+        'main.tex': '\\documentclass{article}\n\\begin{document}\nVersion 1\n\\end{document}\n',
+        'chapters/sec1.tex': 'Initial chapter content.\n'
+      },
+      engine
+    }, async ({ server, project, sandbox }) => {
+      // Create first manual milestone snapshot
+      const created = await server.api('/api/snapshots', 'POST', { label: '投稿初稿', trigger: 'manual' });
+      assert.equal(created.status, 201);
+      assert.equal(created.data.created, true);
+      const snapId = created.data.snapshot.id;
+      assert.equal(created.data.snapshot.fileCount, 2);
+
+      // Consecutive auto snapshot with identical contents deduplicates cleanly
+      const dedup = await server.api('/api/snapshots', 'POST', { trigger: 'compile' });
+      assert.equal(dedup.status, 201);
+      assert.equal(dedup.data.deduplicated, true);
+
+      // Modify main.tex and inspect diff detail
+      await fs.writeFile(path.join(project, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nVersion 2 modified\n\\end{document}\n');
+      const detail = await server.api(`/api/snapshots/detail?id=${encodeURIComponent(snapId)}`);
+      assert.equal(detail.status, 200);
+      const mainDiff = detail.data.files.find(f => f.path === 'main.tex');
+      assert.equal(mainDiff.status, 'modified');
+      const secDiff = detail.data.files.find(f => f.path === 'chapters/sec1.tex');
+      assert.equal(secDiff.status, 'same');
+
+      const fileCompare = await server.api(`/api/snapshots/file?id=${encodeURIComponent(snapId)}&path=main.tex`);
+      assert.equal(fileCompare.status, 200);
+      assert.match(fileCompare.data.snapshotContent, /Version 1/);
+      assert.match(fileCompare.data.currentContent, /Version 2 modified/);
+
+      // Reject path traversal in snapshot id
+      assert.equal((await server.api('/api/snapshots/detail?id=../escape')).status, 400);
+
+      // Compile lock blocks restore with 409
+      const running = server.api('/api/compile', 'POST', { rootFile: 'main.tex', token: 'tok-snap-lock' });
+      await waitFor(async () => (await engineCalls(path.join(sandbox, 'engine.log'))).length >= 1, 8_000, 'engine started');
+      assert.equal((await server.api('/api/snapshots/restore', 'POST', { id: snapId })).status, 409);
+      await server.api('/api/compile/cancel', 'POST', { token: 'tok-snap-lock' });
+      await running;
+
+      // Single-file restore reverts main.tex and automatically records a safety backup snapshot
+      const restored = await server.api('/api/snapshots/restore', 'POST', { id: snapId, path: 'main.tex' });
+      assert.equal(restored.status, 200);
+      assert.deepEqual(restored.data.restoredFiles, ['main.tex']);
+      assert.ok(restored.data.backupSnapshot?.id);
+      assert.match(await fs.readFile(path.join(project, 'main.tex'), 'utf8'), /Version 1/);
+
+      // Delete original snapshot and verify list shrinks
+      const del = await server.api(`/api/snapshots?id=${encodeURIComponent(snapId)}`, 'DELETE');
+      assert.equal(del.status, 200);
+      const list = await server.api('/api/snapshots');
+      assert.ok(!list.data.snapshots.some(s => s.id === snapId));
+
+      // Symlinked .latex-tools/snapshots directory is refused with 400
+      await fs.rm(path.join(project, '.latex-tools', 'snapshots'), { recursive: true, force: true });
+      const extSnap = path.join(sandbox, 'ext-snaps');
+      await fs.mkdir(extSnap, { recursive: true });
+      await fs.symlink(extSnap, path.join(project, '.latex-tools', 'snapshots'));
+      assert.equal((await server.api('/api/snapshots')).status, 400);
+    });
+  });
+
+  test('cross-file atomic refactor renames labels and bib keys across files while preserving comments', async () => {
+    await withFixture({
+      files: {
+        'main.tex': [
+          '\\documentclass{article}',
+          '\\begin{document}',
+          'See \\eqref{eq:old} and \\cref{eq:old,sec:other}. % keep \\ref{eq:old} in comment',
+          'Cited in \\cite[p.2]{smith2020,jones2021}. % comment \\cite{smith2020}',
+          '\\input{sections/math}',
+          '\\end{document}'
+        ].join('\n') + '\n',
+        'sections/math.tex': '\\begin{equation}\n  E = mc^2 \\label{eq:old}\n\\end{equation}\n',
+        'references.bib': '@article{smith2020,\n  title = {Great Paper},\n  year = {2020}\n}\n'
+      }
+    }, async ({ server, project }) => {
+      // Dry run for label
+      const dry = await server.api('/api/refactor/rename', 'POST', { kind: 'label', fromKey: 'eq:old', toKey: 'eq:energy', dryRun: true });
+      assert.equal(dry.status, 200);
+      assert.equal(dry.data.totalReplacements, 3);
+      assert.equal(dry.data.filesAffected.length, 2);
+
+      // Apply label rename
+      const appliedLabel = await server.api('/api/refactor/rename', 'POST', { kind: 'label', fromKey: 'eq:old', toKey: 'eq:energy', dryRun: false });
+      assert.equal(appliedLabel.status, 200);
+      assert.equal(appliedLabel.data.totalReplacements, 3);
+      const mainAfterLabel = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+      assert.ok(mainAfterLabel.includes('\\eqref{eq:energy}'));
+      assert.ok(mainAfterLabel.includes('\\cref{eq:energy,sec:other}'));
+      assert.ok(mainAfterLabel.includes('% keep \\ref{eq:old} in comment'), 'comments must never be mutated');
+      const mathAfter = await fs.readFile(path.join(project, 'sections/math.tex'), 'utf8');
+      assert.ok(mathAfter.includes('\\label{eq:energy}'));
+
+      // Apply cite rename across .bib and .tex
+      const appliedCite = await server.api('/api/refactor/rename', 'POST', { kind: 'cite', fromKey: 'smith2020', toKey: 'smith2020deep', dryRun: false });
+      assert.equal(appliedCite.status, 200);
+      assert.equal(appliedCite.data.totalReplacements, 2);
+      const bibAfter = await fs.readFile(path.join(project, 'references.bib'), 'utf8');
+      assert.ok(bibAfter.includes('@article{smith2020deep,'));
+      const mainAfterCite = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+      assert.ok(mainAfterCite.includes('\\cite[p.2]{smith2020deep,jones2021}'));
+      assert.ok(mainAfterCite.includes('% comment \\cite{smith2020}'));
+
+      // Reject malformed keys
+      assert.equal((await server.api('/api/refactor/rename', 'POST', { kind: 'label', fromKey: 'a', toKey: 'bad,key' })).status, 400);
+      assert.equal((await server.api('/api/refactor/rename', 'POST', { kind: 'label', fromKey: 'same', toKey: 'same' })).status, 400);
+    });
+  });
+
+  test('submission export flattens recursive inputs safely and builds valid ZIP archive excluding .latex-tools', async () => {
+    await withFixture({
+      files: {
+        'main.tex': [
+          '%!TEX program = xelatex',
+          '% full line comment to strip',
+          '\\documentclass{article}',
+          '\\begin{document}',
+          '\\input{sections/a}',
+          'Done 100\\%. % trailing comment',
+          '\\end{document}'
+        ].join('\n') + '\n',
+        'sections/a.tex': 'Chapter A body\n\\input{sections/b}\n',
+        'sections/b.tex': 'Chapter B body\n\\input{sections/a}\n', // intentional cycle!
+        'references.bib': '@article{k2026, title={T}, year={2026}}\n'
+      },
+      images: { 'fig.png': pngBytes }
+    }, async ({ server, project }) => {
+      // Create junk under .latex-tools to prove ZIP excludes it
+      await fs.mkdir(path.join(project, '.latex-tools', 'snapshots'), { recursive: true });
+      await fs.writeFile(path.join(project, '.latex-tools', 'snapshots', 'secret.json'), '{}');
+
+      const flattened = await server.api('/api/export/flatten', 'POST', { rootFile: 'main.tex', stripComments: true });
+      assert.equal(flattened.status, 200);
+      assert.deepEqual(flattened.data.filesMerged, ['main.tex', 'sections/a.tex', 'sections/b.tex']);
+      assert.ok(flattened.data.content.includes('%!TEX program = xelatex'), 'magic TeX directives preserved');
+      assert.ok(flattened.data.content.includes('Chapter A body'));
+      assert.ok(flattened.data.content.includes('Chapter B body'));
+      assert.ok(flattened.data.content.includes('Done 100\\%.'), 'escaped percent preserved');
+      assert.ok(!flattened.data.content.includes('full line comment to strip'));
+      assert.ok(!flattened.data.content.includes('trailing comment'));
+
+      const zipRes = await server.request('/api/export/bundle?rootFile=main.tex&includePdf=0');
+      assert.equal(zipRes.status, 200);
+      assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+      const buf = Buffer.from(await zipRes.arrayBuffer());
+      assert.equal(buf.readUInt32LE(0), 0x04034B50, 'valid PKZIP local header magic');
+      const textView = buf.toString('latin1');
+      assert.ok(textView.includes('main.tex'));
+      assert.ok(textView.includes('sections/a.tex'));
+      assert.ok(textView.includes('figures/fig.png'));
+      assert.ok(!textView.includes('.latex-tools'), 'ZIP must never leak .latex-tools internal files');
+    });
+  });
+
+  test('references expose mathTex & preamble macros, and bib/fetch rejects arbitrary URLs', async () => {
+    await withFixture({
+      files: {
+        'main.tex': [
+          '\\documentclass{article}',
+          '\\newcommand{\\R}{\\mathbb{R}}',
+          '\\DeclareMathOperator*{\\argmax}{arg\\,max}',
+          '\\begin{document}',
+          '\\begin{equation}',
+          '  \\hat{\\theta} = \\argmax_{\\theta \\in \\R} L(\\theta)',
+          '  \\label{eq:opt}',
+          '\\end{equation}',
+          '\\end{document}'
+        ].join('\n') + '\n'
+      }
+    }, async ({ server }) => {
+      const refs = await server.api('/api/references', 'POST', { rootFile: 'main.tex' });
+      assert.equal(refs.status, 200);
+      assert.equal(refs.data.macros['\\R'], '\\mathbb{R}');
+      assert.equal(refs.data.macros['\\argmax'], '\\operatorname*{arg\\,max}');
+      const optLabel = refs.data.labels.find(l => l.key === 'eq:opt');
+      assert.ok(optLabel?.mathTex?.includes('\\argmax'), `label mathTex extracted: ${optLabel?.mathTex}`);
+
+      // Strict DOI / arXiv validation blocks SSRF / arbitrary URLs immediately with 400
+      assert.equal((await server.api('/api/bib/fetch', 'POST', { query: 'http://127.0.0.1:3210/api/status' })).status, 400);
+      assert.equal((await server.api('/api/bib/fetch', 'POST', { query: 'https://example.com/evil' })).status, 400);
+      assert.equal((await server.api('/api/bib/fetch', 'POST', { query: '' })).status, 400);
+    });
   });
 });
