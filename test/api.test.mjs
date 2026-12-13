@@ -35,7 +35,10 @@ after(async () => {
 
 async function availablePort() {
   const probe = net.createServer();
-  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', resolve);
+  });
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   return port;
@@ -102,10 +105,12 @@ async function toolDirectory({ engine, extraPath, barePath = false, empty = fals
   return { bin, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
 }
 
-async function startServer({ env = {}, waitMs = 15_000 } = {}) {
+async function startServer({ env = {}, desktop = false, waitMs = 15_000 } = {}) {
   const port = await availablePort();
   const base = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, ['server/index.mjs'], {
+  const executable = desktop ? path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex') : process.execPath;
+  const args = desktop ? ['--server', '--port', String(port)] : ['server/index.mjs'];
+  const child = spawn(executable, args, {
     cwd: repository,
     env: { ...process.env, PORT: String(port), ...env },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -253,7 +258,7 @@ async function createFixture({
     }
   };
 
-  fixture.server = await startServer({ env: { ...enginePaths, ...env, ...(tool ? { PATH: tool.PATH } : {}) }, ...server });
+  fixture.server = await startServer({ env: { ...enginePaths, ...env, ...(server.desktop && tool ? { TECTONIC_BIN: path.join(tool.bin, 'tectonic') } : {}), ...(tool ? { PATH: tool.PATH } : {}) }, ...server });
   if (withProject) {
     const opened = await fixture.server.api('/api/project/open', 'POST', { path: project });
     assert.equal(opened.status, 200, `fixture opens its project: ${opened.text}`);
@@ -887,6 +892,39 @@ describe('templates', () => {
     });
   });
 
+  test('tutorial template creates interactive practice paper with equation, table and bib', async () => {
+    await withFixture({}, async ({ server, project }) => {
+      const created = await server.api('/api/template', 'POST', { kind: 'tutorial' });
+      assert.equal(created.status, 201);
+      assert.equal(created.data.main, 'main.tex');
+      const source = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+      const bib = await fs.readFile(path.join(project, 'references.bib'), 'utf8');
+      assert.ok(source.includes(String.raw`\label{eq:demo}`));
+      assert.ok(source.includes(String.raw`\toprule`));
+      assert.ok(source.includes(String.raw`\cite{vaswani2017}`));
+      assert.ok(bib.includes('@inproceedings{vaswani2017'));
+    });
+  });
+
+  test('thesis and beamer templates create modular sections and slides safely', async () => {
+    await withFixture({}, async ({ server, project }) => {
+      const created = await server.api('/api/template', 'POST', { kind: 'thesis' });
+      assert.equal(created.status, 201);
+      assert.equal(created.data.main, 'main.tex');
+      const mainTex = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+      const methodTex = await fs.readFile(path.join(project, 'sections/method.tex'), 'utf8');
+      assert.ok(mainTex.includes(String.raw`\input{sections/method}`));
+      assert.ok(methodTex.includes(String.raw`\label{eq:objective}`));
+    });
+    await withFixture({}, async ({ server, project }) => {
+      const created = await server.api('/api/template', 'POST', { kind: 'beamer' });
+      assert.equal(created.status, 201);
+      const slides = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
+      assert.ok(slides.includes('ctexbeamer'));
+      assert.ok(slides.includes(String.raw`\begin{frame}`));
+    });
+  });
+
   test('template endpoint rejects unknown and inherited kinds', async () => {
     await withFixture({}, async ({ server, project }) => {
       for (const kind of ['constructor', '__proto__', 'toString', 'nope', '', 42]) {
@@ -1219,7 +1257,7 @@ wait
       const status = await fixture.server.api('/api/status');
       assert.equal(status.status, 200, 'the service is alive after the client vanished');
 
-      // Now stop the server the way stop.sh does, mid-compile.
+      // Now stop the server the way SIGTERM does, mid-compile.
       await fixture.server.close();
       const outcome = await pending.then(() => 'resolved', () => 'rejected');
       assert.ok(['resolved', 'rejected'].includes(outcome));
@@ -1725,10 +1763,28 @@ exit 0
       // After compile ends, delete succeeds for both text and image files
       const deletedTex = await server.api('/api/file?path=chapters%2Fintro.tex', 'DELETE');
       assert.equal(deletedTex.status, 200);
+      assert.equal(deletedTex.data.trashed, true);
+      assert.ok(deletedTex.data.trashId);
       assert.equal(await exists(path.join(project, 'chapters/intro.tex')), false);
+      // Deleted file can be restored from project trash in one call
+      const restoredTex = await server.api('/api/file/restore-trash', 'POST', { trashId: deletedTex.data.trashId });
+      assert.equal(restoredTex.status, 200);
+      assert.equal(restoredTex.data.path, 'chapters/intro.tex');
+      assert.equal(await exists(path.join(project, 'chapters/intro.tex')), true);
       const deletedImg = await server.api('/api/file?path=figures%2Fshot.png', 'DELETE');
       assert.equal(deletedImg.status, 200);
       assert.equal(await exists(path.join(project, 'figures/shot.png')), false);
+      // Trash list & empty endpoints work cleanly alongside health probe
+      const trashList = await server.api('/api/trash');
+      assert.equal(trashList.status, 200);
+      assert.equal(trashList.data.items.length, 1);
+      assert.equal(trashList.data.items[0].path, 'figures/shot.png');
+      const emptied = await server.api('/api/trash', 'DELETE');
+      assert.equal(emptied.status, 200);
+      assert.equal((await server.api('/api/trash')).data.items.length, 0);
+      const health = await server.api('/api/health');
+      assert.equal(health.status, 200);
+      assert.equal(health.data.ok, true);
     });
   });
 });
@@ -1922,5 +1978,64 @@ describe('100x studio endpoints: snapshots, symbol refactor, submission export, 
       assert.equal((await server.api('/api/bib/fetch', 'POST', { query: 'https://example.com/evil' })).status, 400);
       assert.equal((await server.api('/api/bib/fetch', 'POST', { query: '' })).status, 400);
     });
+  });
+});
+
+for (const desktop of [false, true]) {
+  const engine = desktop ? 'Rust desktop' : 'Node';
+  const built = await exists(path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex'));
+  test(engine + ' guarded replacement and undo', { skip: desktop && !built }, async () => {
+    await withFixture({ server: { desktop }, files: { 'main.tex': '原稿' } }, async ({ project, server }) => {
+      const target = path.join(project, 'main.tex');
+      const read = async () => (await server.api('/api/file?path=main.tex')).data;
+      const put = data => server.api('/api/file', 'PUT', data);
+      const file = await read();
+      const change = { ...file, expectedRoot: project, expectedContent: '原稿', content: '新稿' };
+      assert.equal((await put({ ...change, expectedRoot: project + '-other' })).status, 409);
+      assert.equal((await put({ ...change, expectedContent: '旧内容' })).status, 409);
+      assert.equal((await read()).content, '原稿');
+      const original = await fs.stat(target);
+      const result = await put(change);
+      assert.equal(result.status, 200, result.text);
+      const saved = await fs.stat(target);
+      assert.notEqual(saved.ino, original.ino);
+      assert.equal(saved.mode, original.mode);
+      assert.equal((await read()).content, '新稿');
+      await fs.writeFile(target, '后续编辑');
+      const undo = { ...await read(), expectedRoot: project, expectedContent: '新稿', content: '原稿' };
+      assert.equal((await put(undo)).status, 409);
+      assert.equal((await read()).content, '后续编辑');
+      assert.equal((await fs.readdir(project)).some(f => f.startsWith('.yantai-')), false);
+    });
+  });
+}
+
+test('desktop automatic compile reuses only unchanged inputs and intact outputs', {
+  skip: !await exists(path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex'))
+}, async () => {
+  const engine = fakeEngine(`
+    echo pdf > "$outdir/$stem.pdf"
+    echo sync > "$outdir/$stem.synctex.gz"
+  `);
+  await withFixture({ server: { desktop: true }, engine, files: {
+    'main.tex': '\\input{sections/a}', 'sections/a.tex': 'chapter', 'refs.bib': 'refs'
+  } }, async ({ server, place, logFile, project }) => {
+    async function compile(allowReuse, expected) {
+      const result = await server.api('/api/compile', 'POST', { rootFile: 'main.tex', allowReuse });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.data.ok, true, result.text);
+      assert.equal(result.data.cached, expected, result.text);
+    }
+    await compile(false, false);
+    await compile(true, true);
+    await place('sections/a.tex', 'changed');
+    await compile(true, false);
+    await place('refs.bib', 'other');
+    await compile(true, false);
+    await compile(true, true);
+    await fs.unlink(path.join(project, '.latex-tools/build/main.synctex.gz'));
+    await compile(true, false);
+    await compile(false, false);
+    assert.equal((await engineCalls(logFile)).length, 5);
   });
 });

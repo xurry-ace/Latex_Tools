@@ -113,8 +113,10 @@ async function main() {
   }
 
   step('构建与启动');
-  // 每次跑都重新构建：dist 是产物，拿旧产物测等于没测改动
-  await new Promise((resolve, reject) => {
+  const desktop = process.argv.includes('--desktop');
+  // Desktop tests must exercise the exact assets shipped in the bundle.
+  const bundle = path.join(repository, 'dist-app/砚台.app/Contents');
+  if (!desktop) await new Promise((resolve, reject) => {
     const build = spawn(process.execPath, [path.join(repository, 'node_modules/vite/bin/vite.js'), 'build'], { cwd: repository, stdio: 'ignore' });
     build.once('error', reject);
     build.once('exit', code => (code === 0 ? resolve() : reject(new Error(`vite build 退出码 ${code}`))));
@@ -228,9 +230,10 @@ async function main() {
     const bigFixtureBytes = Buffer.byteLength(bigFixture);
     const mainClean = await fs.readFile(path.join(project, 'main.tex'), 'utf8');
 
-    server = spawn(process.execPath, ['server/index.mjs'], {
+    const executable = desktop ? path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex') : process.execPath;
+    server = spawn(executable, desktop ? ['--server'] : ['server/index.mjs'], {
       cwd: repository,
-      env: { ...process.env, PORT: String(port) },
+      env: { ...process.env, PORT: String(port), ...(desktop ? { YANTAI_DIST_DIR: path.join(bundle, 'Resources/dist') } : {}) },
       stdio: 'ignore'
     });
     ownServerPids.add(server.pid);
@@ -344,6 +347,18 @@ async function main() {
     await send('Page.navigate', { url: `${base}/` });
     check('首屏渲染出顶栏', await probe(`!!document.querySelector('#app .topbar')`, 15000));
 
+    for (const width of [1024, 1440]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: false });
+      await sleep(200);
+      check(width + 'px 窗口中编译和保存按钮可见', await js(`['saveButton', 'compileButton'].every(id => {
+        const rect = document.getElementById(id).getBoundingClientRect();
+        return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth;
+      })`));
+    }
+    await click('.view-modes [data-layout-width="60"]');
+    check('审阅布局切换到 60% 预览', await probe("document.querySelector('#workspace').style.getPropertyValue('--inspector-width') === '60%'"));
+    await click('.view-modes [data-layout-width="46"]');
+    await send('Emulation.clearDeviceMetricsOverride');
     // 画布上限从源码里读，避免测试与实现各写一个数
     const source = await fs.readFile(path.join(repository, 'src/main.js'), 'utf8');
     const canvasLimit = Number(source.match(/const PDF_MAX_LIVE_CANVASES = (\d+)/)?.[1] || 0);
@@ -382,6 +397,26 @@ async function main() {
     await probe(`document.querySelector('#saveButton').disabled`);
     const continued = await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8');
     check('生成后可直接在第一段末尾续写', continued.includes('20\\%。接着记录第二次观察。'));
+    step('预览、取消、应用并撤销跨文件替换');
+    await click('#searchProjectBtn');
+    await js(`document.querySelector('#searchInput').value = '校园步行观察';
+      document.querySelector('#searchInput').dispatchEvent(new Event('input'))`);
+    check('搜索找到标题', await probe("document.querySelector('#searchResults .search-item')"));
+    await click('#searchReplaceToggle');
+    await js("document.querySelector('#searchReplaceInput').value = '校园路线记录'");
+    await click('#searchReplaceAllBtn');
+    check('预览显示新标题', await probe("document.querySelector('.replace-preview .diff-add')?.textContent.includes('校园路线记录')"));
+    await click('.replace-preview [value=cancel]');
+    check('取消不写文件', await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8') === continued);
+    await probe("!document.querySelector('#searchReplaceAllBtn').disabled");
+    await click('#searchReplaceAllBtn');
+    await probe("document.querySelector('.replace-preview[open]')");
+    await click('.replace-preview [value=apply]');
+    check('写入已选修改', await probe("!document.querySelector('#undoActionBar').hidden")
+      && (await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8')).includes('校园路线记录'));
+    await click('#undoActionBtn');
+    check('撤销恢复原稿', await probe("document.querySelector('#undoActionBar').hidden")
+      && await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8') === continued);
     // Keep the first project's real response in flight while opening another main.tex.
     await js(`(() => {
       const original = window.fetch;
@@ -446,6 +481,10 @@ async function main() {
     // 外部修改检查只挂在 focus / visibilitychange 上：改完盘上的文件要模拟「用户切回标签页」
     await fs.appendFile(path.join(project, 'main.tex'), '\n% 外部修改标记 EXTERNAL-MARK-77\n');
     await refocus();
+    // CodeMirror virtualizes off-screen lines. Reveal the end before checking a marker appended there.
+    const revealEnd = () => js("document.querySelector('#editor .cm-scroller').scrollTop = 1e7; true");
+    await sleep(300);
+    await revealEnd();
     const synced = await probe(`document.querySelector('.cm-content').textContent.includes('EXTERNAL-MARK-77')`, 25000);
     check('外部修改自动同步到编辑器（缓冲区干净）', synced, `编辑器 ${await count(`document.querySelector('.cm-content').textContent.length`)} 字符`);
 
@@ -454,6 +493,8 @@ async function main() {
     const broken = mainClean.replace('\\end{document}', (brokenLine + '\n').repeat(140) + '\\end{document}');
     await fs.writeFile(path.join(project, 'main.tex'), broken);
     await refocus();
+    await sleep(300);
+    await revealEnd();
     check('坏掉的版本同步进编辑器', await probe(`document.querySelector('.cm-content').textContent.includes('undefinedcommand')`, 25000));
     const canvasesBeforeFail = await count(`document.querySelectorAll('#pdfStage canvas.pdf-canvas').length`);
     await click('#compileButton');

@@ -1,0 +1,363 @@
+<dialog id="modal" class="modal">
+      <form method="dialog">
+        <button class="modal-close" value="cancel" aria-label="关闭">×</button>
+        <h2 id="modalTitle"></h2>
+        <p id="modalDescription"></p>
+        <button type="button" class="button secondary" id="chooseFolder" hidden>在 Finder 中选择文件夹…</button>
+        <input id="modalInput" autocomplete="off" />
+        <div id="modalRecentWrap" class="modal-recent-wrap" hidden></div>
+        <div class="modal-actions"><button class="button subtle" value="cancel">取消</button><button class="button primary" id="modalSubmit" value="submit">确定</button></div>
+      </form>
+    </dialog>
+    <dialog class="modal first-paper-dialog" id="firstPaperDialog" aria-labelledby="firstPaperHeading">
+      <form id="firstPaperForm">
+        <h2 id="firstPaperHeading">写第一篇论文</h2>
+        <p>用普通文字写下开头。生成 PDF 后，可以在编辑器里接着写。</p>
+        <label for="paperTitle">论文题目</label>
+        <input id="paperTitle" maxlength="160" required placeholder="例如：校园步行路线观察" />
+        <label for="paperAuthor">作者<span>选填</span></label>
+        <input id="paperAuthor" maxlength="100" autocomplete="name" />
+        <label for="paperBody">正文</label>
+        <textarea id="paperBody" rows="5" maxlength="20000" required aria-describedby="paperBodyHint" placeholder="这篇论文想研究什么问题？"></textarea>
+        <small id="paperBodyHint">段落之间空一行。百分号、下划线等符号可以直接输入。</small>
+        <div class="paper-destination"><span>保存到 <strong id="paperFolder"></strong></span><button type="button" class="text-button" id="changePaperFolder">更换文件夹</button></div>
+        <div id="paperError" class="paper-error" role="alert" hidden></div>
+        <div class="modal-actions">
+          <button type="button" class="button subtle" id="cancelFirstPaper">取消</button>
+          <button type="submit" class="button primary" id="generateFirstPaper">生成论文并预览</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="searchModal" class="modal search-modal">
+      <div class="search-head">
+        <div class="search-input-col">
+          <div class="search-input-row">
+            <input id="searchInput" type="search" placeholder="搜索所有 .tex / .bib 文件… (⌘⇧F)" autocomplete="off" />
+            <button id="searchCase" class="search-flag" type="button" title="区分大小写">Aa</button>
+            <button id="searchRegex" class="search-flag" type="button" title="正则表达式">.*</button>
+            <button id="searchAllFiles" class="search-flag" type="button" title="将扫描上限从 200 放宽到 2000 个文件">全量</button>
+            <button id="searchReplaceToggle" class="search-flag" type="button" title="展开/收起跨文件批量替换">替换</button>
+          </div>
+          <div class="search-replace-row" id="searchReplaceRow" hidden>
+            <input id="searchReplaceInput" type="text" placeholder="替换为…（替换当前检索结果中的所有匹配文件）" autocomplete="off" />
+            <button id="searchReplaceAllBtn" class="button secondary search-replace-btn" type="button">预览替换</button>
+          </div>
+        </div>
+        <button class="modal-close search-close" type="button" id="searchClose" aria-label="关闭搜索">×</button>
+      </div>
+      <div class="search-meta" id="searchMeta">输入关键词开始搜索，回车或点击结果可跳转到对应行。</div>
+      <div class="search-results" id="searchResults"></div>
+      <div class="search-footer"><kbd>⏎</kbd> 打开 <span>·</span> <kbd>↑↓</kbd> 选择 <span>·</span> <kbd>Esc</kbd> 关闭 <span id="searchTruncated"></span><button type="button" class="search-expand-btn" id="searchExpandAllBtn" hidden>扫描全部文件 (≤2000)</button></div>
+    </dialog>
+    <dialog id="quickOpenModal" class="modal search-modal quick-open-modal">
+      <div class="search-head">
+        <div class="search-input-row">
+          <input id="quickOpenInput" type="search" placeholder="搜文件/章节，或输入 >命令 · @文献 · #标签 · :行号 (⌘P / ⌘K)" autocomplete="off" />
+        </div>
+        <button class="modal-close search-close" type="button" id="quickOpenClose" aria-label="关闭快速跳转">×</button>
+      </div>
+      <div class="search-results" id="quickOpenResults"></div>
+      <div class="search-footer"><kbd>></kbd> 命令 <span>·</span> <kbd>@</kbd> 插引用 <span>·</span> <kbd>#</kbd> 插标签 <span>·</span> <kbd>:</kbd> 跳行 <span>·</span> <kbd>⏎</kbd> 执行</div>
+    </dialog>
+    <dialog id="shortcutsModal" class="modal shortcuts-modal">
+      <div class="shortcuts-head">
+        <div>
+          <h2>快捷键与 LaTeX 写作技巧</h2>
+          <p>所有文件只保存在本机项目目录，编译中间产物隔离在 <code>.latex-tools/build/</code>。</p>
+        </div>
+        <button class="modal-close" type="button" id="shortcutsClose" aria-label="关闭快捷键面板">×</button>
+      </div>
+      <div class="shortcuts-grid">
+        <section class="shortcut-group">
+          <h3>编译与正反向定位</h3>
+          <div class="shortcut-row"><span>全文编译更新 PDF</span><kbd>⌘ ↵</kbd></div>
+          <div class="shortcut-row"><span>极速预览选段（无选区自动识别公式/表格）</span><kbd>⌘ L</kbd></div>
+          <div class="shortcut-row"><span>单行极速编译预览</span><kbd>⌘ 双击该行</kbd></div>
+          <div class="shortcut-row"><span>光标位置正向定位 PDF</span><kbd>⌘ J</kbd></div>
+          <div class="shortcut-row"><span>PDF 反向定位 LaTeX 源码</span><kbd>双击 PDF 页面</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>全篇导航、命令与标签页</h3>
+          <div class="shortcut-row"><span>超级命令面板（&gt;命令 / @引用 / #标签）</span><kbd>⌘ K</kbd></div>
+          <div class="shortcut-row"><span>快速打开文件、章节或跳行（:行号）</span><kbd>⌘ P</kbd></div>
+          <div class="shortcut-row"><span>切换已打开的文件标签页</span><kbd>⌘ ⌥ ←/→</kbd></div>
+          <div class="shortcut-row"><span>跨文件全文搜索与批量替换</span><kbd>⌘ ⇧ F</kbd></div>
+          <div class="shortcut-row"><span>悬停预览 / ⌘单击跳转定义</span><kbd>悬停 · ⌘单击</kbd></div>
+          <div class="shortcut-row"><span>跳到下一处编译错误/提示</span><kbd>⌘ ⇧ E</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>LaTeX 流畅输入</h3>
+          <div class="shortcut-row"><span>保存到磁盘</span><kbd>⌘ S</kbd></div>
+          <div class="shortcut-row"><span>✨ 一键美化源码（缩进 + 对齐表格 + 中英间距）</span><kbd>⌘ ⇧ I</kbd></div>
+          <div class="shortcut-row"><span>加粗 / 斜体 / 行内公式</span><kbd>⌘B · ⌘I · ⌘M</kbd></div>
+          <div class="shortcut-row"><span>选中文字自动包裹符号</span><kbd>$ · { · ( · [</kbd></div>
+          <div class="shortcut-row"><span>切换 % 注释（保持选区）</span><kbd>⌘ /</kbd></div>
+          <div class="shortcut-row"><span>跳入下一花括号或跳出括号</span><kbd>Tab</kbd></div>
+          <div class="shortcut-row"><span>自动闭合 \begin 并续写 \item</span><kbd>Enter</kbd></div>
+        </section>
+        <section class="shortcut-group">
+          <h3>专注布局与审阅</h3>
+          <div class="shortcut-row"><span>专注写作模式（隐藏两侧栏）</span><kbd>⌘ ⇧ \</kbd></div>
+          <div class="shortcut-row"><span>折叠 / 展开左侧栏</span><kbd>⌘ \</kbd></div>
+          <div class="shortcut-row"><span>恢复默认左右分栏比例</span><kbd>双击分栏线</kbd></div>
+          <div class="shortcut-row"><span>在当前文件中查找替换</span><kbd>⌘ F</kbd></div>
+          <div class="shortcut-row"><span>文件右键菜单（插 \input / 重命名 / 删除）</span><kbd>右键文件</kbd></div>
+          <div class="shortcut-row"><span>全篇同步重命名标签或文献键</span><kbd>F2</kbd></div>
+          <div class="shortcut-row"><span>打开 / 关闭本速查面板</span><kbd>⌘ ?</kbd></div>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="snapshotModal" class="modal studio-modal snapshot-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🕒 版本快照与逐行对比</h2>
+          <p>纯本地保存在 <code>.latex-tools/snapshots/</code>，不依赖 Git、不污染源码目录；恢复前自动创建安全备份。</p>
+        </div>
+        <button class="modal-close" type="button" id="snapshotClose" aria-label="关闭版本快照">×</button>
+      </div>
+      <div class="snapshot-create-row">
+        <input id="snapshotLabelInput" type="text" maxlength="80" placeholder="给当前版本起个名字，例如：修改实验章节前 / 投稿初稿" autocomplete="off" />
+        <button type="button" class="button primary" id="createSnapshotBtn">＋ 保存快照</button>
+      </div>
+      <div class="snapshot-body">
+        <div class="snapshot-list-pane">
+          <div class="snapshot-pane-title">历史快照 <span id="snapshotCount">0</span></div>
+          <div id="snapshotList" class="snapshot-list"></div>
+        </div>
+        <div class="snapshot-diff-pane">
+          <div class="snapshot-diff-head">
+            <div class="snapshot-files-pills" id="snapshotFilesPills"></div>
+            <div class="snapshot-diff-actions" id="snapshotDiffActions" hidden>
+              <button type="button" class="button subtle" id="restoreSingleFileBtn">仅恢复此文件</button>
+              <button type="button" class="button secondary" id="restoreWholeSnapBtn">恢复整份快照</button>
+            </div>
+          </div>
+          <div id="snapshotDiffView" class="snapshot-diff-view">
+            <div class="tree-empty">点击左侧任意快照即可查看各文件逐行红绿差异对比。</div>
+          </div>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="renameSymbolModal" class="modal studio-modal rename-symbol-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2 id="renameSymbolTitle">✎ 全篇同步重命名</h2>
+          <p id="renameSymbolDesc">原子更新全项目所有 \label / \ref / \eqref / \cite 引用位置（自动忽略注释并先存安全快照）。</p>
+        </div>
+        <button class="modal-close" type="button" id="renameSymbolClose" aria-label="关闭重命名窗口">×</button>
+      </div>
+      <div class="rename-symbol-form">
+        <div class="form-row">
+          <label>类型<select id="renameSymbolKind"><option value="label">交叉引用标签 (\label / \ref)</option><option value="cite">参考文献键 (.bib / \cite)</option></select></label>
+          <label>原名称<input id="renameSymbolFrom" type="text" autocomplete="off" placeholder="eq:old" /></label>
+          <label>新名称<input id="renameSymbolTo" type="text" autocomplete="off" placeholder="eq:new" /></label>
+        </div>
+        <div id="renameSymbolWarning" class="paper-error" hidden></div>
+        <div id="renameSymbolPreview" class="rename-symbol-preview">输入新名称即可实时预览影响的文件与行号。</div>
+        <div class="modal-actions">
+          <button type="button" class="button subtle" id="renameSymbolCancel">取消</button>
+          <button type="button" class="button primary" id="renameSymbolApply" disabled>确认全篇重命名</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="preambleModal" class="modal studio-modal preamble-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>⚙ 导言区与常用学术宏包管理</h2>
+          <p id="preambleModalSub">管理当前编译主文件导言区已加载的 <code>\usepackage</code> 宏包，一键启用或移除（可用 ⌘Z 撤销）。</p>
+        </div>
+        <button class="modal-close" type="button" id="preambleClose" aria-label="关闭导言区管理">×</button>
+      </div>
+      <div id="preamblePackagesGrid" class="preamble-grid"></div>
+    </dialog>
+    <dialog id="exportModal" class="modal studio-modal export-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>📦 投稿打包与单文件合并</h2>
+          <p>自动排除 <code>.latex-tools/</code> 与隐藏临时文件，适合直接上传 arXiv、IEEE、期刊系统或查重平台。</p>
+        </div>
+        <button class="modal-close" type="button" id="exportClose" aria-label="关闭投稿打包">×</button>
+      </div>
+      <div class="export-cards">
+        <section class="export-card">
+          <h3>方式一：一键打包投稿源码 (.zip)</h3>
+          <p>打包项目内全部 .tex / .bib / .sty / .cls 与图片资源（支持中文文件名 UTF-8 编码）。</p>
+          <label class="inline-check"><input type="checkbox" id="exportIncludePdf" checked /><span>一并包含当前主文件编译生成的终版 PDF</span></label>
+          <div class="export-card-actions">
+            <button type="button" class="button primary" id="downloadZipBundleBtn">⬇ 下载投稿源码 .zip</button>
+          </div>
+        </section>
+        <section class="export-card">
+          <h3>方式二：递归合并为单文件 (.tex)</h3>
+          <p>从主文件出发，自动展开所有 <code>\input</code> 与 <code>\include</code> 子章节，便于单文件投稿或字数核验。</p>
+          <label class="inline-check"><input type="checkbox" id="exportStripComments" /><span>去除 <code>%</code> 注释行（保留 <code>%!TEX</code> 指令）</span></label>
+          <div class="export-card-actions">
+            <button type="button" class="button secondary" id="generateFlattenBtn">生成合并预览</button>
+            <button type="button" class="button subtle" id="copyFlattenedBtn" disabled>复制全文</button>
+            <button type="button" class="button subtle" id="downloadFlattenedBtn" disabled>下载单文件 .tex</button>
+          </div>
+          <div id="flattenMeta" class="flatten-meta" hidden></div>
+          <textarea id="flattenPreview" class="flatten-preview" rows="9" readonly hidden></textarea>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="guideModal" class="modal studio-modal guide-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>📖 砚台 · 零基础新手教程与功能直达</h2>
+          <p>完整版图文文档保存在源码目录 <code>docs/新手教程.md</code>；下方可直接点击任意场景卡片立刻试用对应功能。</p>
+        </div>
+        <button class="modal-close" type="button" id="guideClose" aria-label="关闭新手教程">×</button>
+      </div>
+      <div class="guide-tabs" role="tablist" aria-label="新手教程分区">
+        <button type="button" class="scope-chip active" data-guide-tab="quickstart">🚀 3 分钟上手</button>
+        <button type="button" class="scope-chip" data-guide-tab="map">🗺️ 界面全图解</button>
+        <button type="button" class="scope-chip" data-guide-tab="scenarios">🎯 高频场景直达</button>
+        <button type="button" class="scope-chip" data-guide-tab="pitfalls">🛟 常见避坑指南</button>
+      </div>
+      <div class="guide-body" id="guideBody">
+        <div class="guide-pane" data-guide-pane="quickstart">
+          <div class="guide-steps-grid">
+            <div class="guide-step-card"><span class="guide-step-num">1</span><h3>选文件夹 / 建论文</h3><p>论文全部保存在你自己的 Mac 文件夹，无需注册账号。零基础推荐先创建一份自带中文注释、公式和三线表的练习论文。</p></div>
+            <div class="guide-step-card"><span class="guide-step-num">2</span><h3>写正文、插图表</h3><p>段落之间<strong>空一行</strong>即可分段。不会背命令就直接点编辑器上方的「快捷插入」或右侧「插入工具」，也支持直接粘贴 Excel 表格与截图。</p></div>
+            <div class="guide-step-card"><span class="guide-step-num">3</span><h3>编译预览 PDF</h3><p>点右上角绿色 <strong>▶ 编译 PDF</strong>（或 <code>⌘↵</code>），右侧即刻出期刊级 PDF。勾上「自动保存 + 保存即编译」即可全自动刷新。</p></div>
+            <div class="guide-step-card"><span class="guide-step-num">4</span><h3>导出与防丢稿</h3><p>点 PDF 右上角 <strong>导出 ↓</strong> 下载终版；大改前在「工具 ▾ → 版本快照」拍个存档，投稿前一键打包 <code>.zip</code>。</p></div>
+          </div>
+          <div class="guide-cta-bar">
+            <button type="button" class="button primary" data-guide-action="tutorial">🎓 立即体验交互式练习论文</button>
+            <button type="button" class="button secondary" data-guide-action="firstPaper">✍ 写我的第一篇论文</button>
+            <button type="button" class="button subtle" data-guide-action="openProject">📂 打开已有论文文件夹</button>
+          </div>
+        </div>
+        <div class="guide-pane" data-guide-pane="map" hidden>
+          <div class="guide-map-grid">
+            <div class="guide-map-card">
+              <h3>① 顶部主栏</h3>
+              <ul>
+                <li><strong>自动保存 / 保存即编译 / 跟随光标</strong>：懒人三件套，停手自动存盘、编译并滚到当前行。</li>
+                <li><strong>📖 新手教程</strong>：随时打开本指南。</li>
+                <li><strong>工具 ▾</strong>：版本快照时光机、投稿打包 ZIP、导言区宏包开关、全篇重命名、宣纸/羊皮/深夜三套主题。</li>
+                <li><strong>▶ 编译 PDF (⌘↵)</strong>：生成右侧最新 PDF。</li>
+              </ul>
+            </div>
+            <div class="guide-map-card">
+              <h3>② 左侧栏（文件与大纲）</h3>
+              <ul>
+                <li><strong>文件 / 大纲</strong>：查看论文全部文件，或按章节目录一键跳转。</li>
+                <li><strong>⚡ / 🔍 / 📂 / ↻</strong>：快速跳文件(<code>⌘P</code>)、全项目搜索替换(<code>⌘⇧F</code>)、打开 Finder、刷新列表。</li>
+                <li><strong>右键文件</strong>：插 <code>\input</code>、设为编译主文件、重命名、删除。</li>
+              </ul>
+            </div>
+            <div class="guide-map-card">
+              <h3>③ 中间编辑器</h3>
+              <ul>
+                <li><strong>定位 PDF (⌘J)</strong>：右侧 PDF 滚到光标处；<strong>双击 PDF</strong> 反向跳回源码。</li>
+                <li><strong>选段预览 (⌘L)</strong>：只编译当前公式/表格，1 秒看真实效果。</li>
+                <li><strong>✨ 美化 (⌘⇧I)</strong>：一键缩进、对齐表格 <code>&amp;</code>、优化中英文间距。</li>
+                <li><strong>底部语法体检徽章</strong>：0ms 实时查错，点击直接跳转并一键修复。</li>
+              </ul>
+            </div>
+            <div class="guide-map-card">
+              <h3>④ 右侧四大面板</h3>
+              <ul>
+                <li><strong>PDF 预览</strong>：滚动/双页/单页切换、缩放、PDF 内搜字、导出。</li>
+                <li><strong>插入工具</strong>：中文搜公式符号 + 0ms 实时渲染、Excel 转三线表、图片管理。</li>
+                <li><strong>引用</strong>：粘贴 BibTeX / 抓 DOI·arXiv、插 <code>\cite</code> 与 <code>\ref</code>、论文体检。</li>
+                <li><strong>编译日志</strong>：报错白话中文解读 + <strong>⚡ 一键修复</strong>。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <div class="guide-pane" data-guide-pane="scenarios" hidden>
+          <div class="guide-scenario-grid">
+            <button type="button" class="guide-scenario-card" data-guide-action="mathSearch"><strong>∑ 不会背公式命令？</strong><span>点此打开公式构建器，直接输中文（如“积分”“矩阵”“偏导”）搜符号 + 0ms 实时预览</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="tableDesigner"><strong>▦ Excel 秒变三线表</strong><span>点此打开表格设计器，或在编辑器里直接 ⌘V 粘贴 Excel 表格一键转换</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="bibImport"><strong>📚 粘贴 BibTeX / 抓 DOI·arXiv</strong><span>点此打开文献导入，支持从知网、Google Scholar 复制或直接填 DOI/arXiv 编号</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="beautify"><strong>✨ 代码乱了？一键美化</strong><span>自动整理环境缩进、对齐 tabular/align 的 &amp; 列、补齐中英文空格（⌘⇧I）</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="snapshots"><strong>🕒 怕改崩？版本快照时光机</strong><span>纯本地存档 + 红绿逐行 Diff 对比，支持只恢复单个文件，不需要会 Git</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="preamble"><strong>⚙ 缺宏包？可视化开关</strong><span>勾选即可自动在导言区加载 booktabs / amsmath / hyperref / graphicx 等 18 个宏包</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="export"><strong>📦 定稿投稿打包</strong><span>一键导出干净 .zip 源码包（自动排除缓存）或合并所有 \input 为单文件 .tex</span></button>
+            <button type="button" class="guide-scenario-card" data-guide-action="shortcuts"><strong>⌨ 查看全部快捷键</strong><span>速查编译、选段预览、F2 全篇重命名、⌘K 命令面板等高效快捷键</span></button>
+          </div>
+        </div>
+        <div class="guide-pane" data-guide-pane="pitfalls" hidden>
+          <div class="guide-pitfalls-list">
+            <div class="guide-pitfall-item"><strong>1. 打了 % 后整行文字消失？</strong><span>在 LaTeX 中 <code>%</code> 表示注释。写百分比请写 <code>20\%</code>（编辑器实时体检会标黄并给一键修复）。</span></div>
+            <div class="guide-pitfall-item"><strong>2. 正文里打下划线 _ 或 &amp; 报错？</strong><span>正文中请写 <code>\_</code> 和 <code>\&amp;</code>；只有在数学公式 <code>$x_i$</code> 或表格列分隔里才直接写。</span></div>
+            <div class="guide-pitfall-item"><strong>3. 公式里打了中文逗号/括号？</strong><span>如 <code>$x，y$</code> 会排版错乱或报错。实时体检会自动标出并支持一键转英文标点，或点「✨ 美化」批量修好。</span></div>
+            <div class="guide-pitfall-item"><strong>4. 回车一次没有换段？</strong><span>LaTeX 需要<strong>空一行</strong>（连敲两次回车）才算新段落。</span></div>
+            <div class="guide-pitfall-item"><strong>5. 提示 Undefined control sequence？</strong><span>通常是命令拼写错了，或者忘了加载对应宏包（如 <code>\toprule</code> 需要 <code>booktabs</code>）。直接点日志里的「⚡ 一键修复」即可。</span></div>
+            <div class="guide-pitfall-item"><strong>6. 多文件项目编译报错？</strong><span>确认编辑器右上角「主文件」下拉框选的是总入口 <code>main.tex</code>，而不是子章节文件。</span></div>
+          </div>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="templateGalleryModal" class="modal studio-modal template-gallery-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🎨 模板中心与成品预览</h2>
+          <p>选择任意模板一键生成项目文件（绝不覆盖已有同名文件）；未打开文件夹时会自动引导选择保存位置。</p>
+        </div>
+        <button class="modal-close" type="button" id="templateGalleryClose" aria-label="关闭模板中心">×</button>
+      </div>
+      <div class="tpl-gallery-grid" id="templateGalleryGrid"></div>
+    </dialog>
+    <dialog id="trashModal" class="modal studio-modal trash-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🗑 项目回收站</h2>
+          <p>通过砚台删除的文件都会安全暂存在 <code>.latex-tools/trash/</code>，随时可一键原位恢复。</p>
+        </div>
+        <button class="modal-close" type="button" id="trashClose" aria-label="关闭回收站">×</button>
+      </div>
+      <div id="trashList" class="checklist-items"></div>
+      <div class="checklist-footer">
+        <button type="button" class="button subtle" id="trashRefreshBtn">↻ 刷新</button>
+        <button type="button" class="button danger" id="trashEmptyBtn">清空回收站</button>
+      </div>
+    </dialog>
+    <dialog id="checklistModal" class="modal studio-modal checklist-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>📋 投稿前自动检查清单</h2>
+          <p id="checklistSummary">正在全面扫描论文编译状态、引用、图片、占位符与语法…</p>
+        </div>
+        <button class="modal-close" type="button" id="checklistClose" aria-label="关闭投稿检查">×</button>
+      </div>
+      <div id="checklistItems" class="checklist-items"></div>
+      <div class="checklist-footer">
+        <button type="button" class="button subtle" id="checklistRefreshBtn">↻ 重新体检</button>
+        <button type="button" class="button primary" id="checklistGoExportBtn">📦 前往打包投稿 .zip</button>
+      </div>
+    </dialog>
+    <dialog id="conflictDiffModal" class="modal studio-modal conflict-diff-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🔍 外部修改冲突对比</h2>
+          <p id="conflictDiffSub">红色（−）为磁盘最新内容，绿色（＋）为你当前编辑器中的内容。</p>
+        </div>
+        <button class="modal-close" type="button" id="conflictDiffClose" aria-label="关闭差异对比">×</button>
+      </div>
+      <div id="conflictDiffView" class="snapshot-diff-view conflict-diff-view"></div>
+      <div class="checklist-footer">
+        <button type="button" class="button subtle" id="conflictUseDiskBtn">采用磁盘版本</button>
+        <button type="button" class="button primary" id="conflictUseMineBtn">保留我的内容并覆盖磁盘</button>
+      </div>
+    </dialog>
+    <dialog id="staleExportModal" class="modal stale-export-modal">
+      <div class="studio-modal-head">
+        <div>
+          <h2>🟡 当前 PDF 不是最新版本</h2>
+          <p id="staleExportReason">你在上次编译之后修改了正文，直接导出会下载旧版 PDF。</p>
+        </div>
+        <button class="modal-close" type="button" id="staleExportClose" aria-label="关闭">×</button>
+      </div>
+      <div class="stale-export-actions">
+        <button type="button" class="button primary" id="staleExportCompileBtn">▶ 编译并导出最新版</button>
+        <button type="button" class="button subtle" id="staleExportOldBtn">仍然导出当前旧版</button>
+        <button type="button" class="button subtle" id="staleExportCancelBtn">取消</button>
+      </div>
+    </dialog>
+    <div id="fileContextMenu" class="context-menu" role="menu" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>

@@ -99,7 +99,7 @@ Tectonic 会派生 `xelatex` / `xdvipdfmx` / `biber` 孙进程，`child.kill()` 
 - SIGTERM → 5 秒后 SIGKILL 的兜底同样走 `killTree`。
 - 进程退出收口：`process.on('SIGTERM')` / `('SIGINT')` / `'beforeExit'` 之外，新增 `shutdown()`：
   若有 `compileJob.child`，先 `killTree(compileJob.child, 'SIGKILL')`，再 `server.close()` 后退出。
-  这样 `stop.sh` 在编译中途停服务时不会留下继续写 `.latex-tools/build/` 的孤儿引擎（Agent.md 要求无残留进程）。
+  这样 `SIGTERM` 在编译中途停服务时不会留下继续写 `.latex-tools/build/` 的孤儿引擎（Agent.md 要求无残留进程）。
 - 取消端点仍然只发 SIGINT（让 TeX 尽量写出可读日志），5 秒兜底 SIGKILL。
 
 ### 9.2 错误响应不得泄漏系统细节

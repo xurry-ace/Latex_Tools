@@ -1,0 +1,445 @@
+
+  <div class="app-shell">
+    <header class="topbar">
+      <button class="sidebar-toggle-btn" id="toggleSidebar" title="折叠/展开左侧边栏 (⌘\)" aria-label="折叠或展开左侧边栏" aria-expanded="true">☰</button>
+      <div class="brand"><span class="brand-mark">砚</span><span><strong>砚台</strong><small>LaTeX 写作台</small></span></div>
+      <button type="button" class="header-project" id="headerProjectTrigger" title="点击切换或打开其他项目"><span class="header-caption">当前项目</span><span id="projectName">尚未打开项目</span></button>
+      <div class="header-actions">
+        <div class="view-modes" role="group" aria-label="工作区布局">
+          <button type="button" data-layout-width="32" style="--split:68%" title="写作优先" aria-label="写作优先">写作</button>
+          <button type="button" data-layout-width="46" style="--split:50%" title="均衡布局" aria-label="均衡布局">均衡</button>
+          <button type="button" data-layout-width="60" style="--split:32%" title="审阅优先" aria-label="审阅优先">审阅</button>
+        </div>
+        <div class="topbar-overflow" id="topbarOverflow" data-overflow="start">
+          <span class="topbar-menu-caption">工具与项目</span>
+          <button class="button subtle guide-topbar-btn" id="guideHelpBtn" type="button" title="打开零基础新手教程与界面导览">教程</button>
+          <div class="studio-menu-anchor">
+            <button class="button subtle studio-menu-btn" id="studioMenuBtn" type="button" aria-haspopup="true" aria-expanded="false" title="写作偏好、版本快照、投稿打包、宏包管理、主题与分栏">工具 ▾</button>
+            <div class="studio-menu" id="studioMenu" role="menu" hidden>
+              <button type="button" class="studio-menu-item" id="menuSnapshots"><span>🕒 版本快照与对比</span><kbd>Time Machine</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuChecklist"><span>📋 投稿前自动检查清单</span><kbd>Audit</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuExport"><span>📦 打包投稿 ZIP / 合并单文件</span><kbd>Export</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuTemplates"><span>🎨 模板中心与成品预览</span><kbd>Templates</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuTrash"><span>🗑 项目回收站（恢复删错文件）</span><kbd>Trash</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuPreamble"><span>⚙ 导言区与宏包管理</span><kbd>Preamble</kbd></button>
+              <button type="button" class="studio-menu-item" id="menuRenameSymbol"><span>✎ 全篇重命名标签/文献</span><kbd>F2</kbd></button>
+              <div class="studio-menu-sep"></div>
+              <label class="studio-menu-toggle" title="修改停顿后自动保存到本机文件"><input type="checkbox" id="autoSaveToggle" /><span>自动保存（停顿 1.5s）</span></label>
+              <label class="studio-menu-toggle" title="保存时自动在后台编译更新 PDF"><input type="checkbox" id="autoCompileToggle" /><span>保存即自动编译 PDF</span></label>
+              <label class="studio-menu-toggle" title="编译成功后自动将右侧 PDF 定位并高亮到当前光标行"><input type="checkbox" id="autoSyncToggle" /><span>编译后自动跟随光标</span></label>
+              <div class="studio-menu-sep"></div>
+              <div class="studio-menu-theme-row">
+                <span>写作主题</span>
+                <div class="theme-pills" id="themePills">
+                  <button type="button" data-theme-choice="system" title="跟随系统外观">系统</button>
+                  <button type="button" data-theme-choice="light" title="宣纸亮白">宣纸</button>
+                  <button type="button" data-theme-choice="sepia" title="羊皮护眼">羊皮</button>
+                  <button type="button" data-theme-choice="dark" title="深夜墨韵暗色">深夜</button>
+                </div>
+              </div>
+              <div class="studio-menu-theme-row">
+                <span>分栏比例</span>
+                <div class="theme-pills" id="layoutPresets">
+                  <button type="button" data-layout-width="32" title="写作优先（左侧编辑区更宽）">写作</button>
+                  <button type="button" data-layout-width="46" title="双栏均衡（默认比例）">均衡</button>
+                  <button type="button" data-layout-width="60" title="审阅优先（右侧 PDF 更宽）">审阅</button>
+                </div>
+              </div>
+              <label class="studio-menu-toggle"><input type="checkbox" id="liveMathToggle" /><span>实时 KaTeX 公式预览</span></label>
+              <label class="studio-menu-toggle"><input type="checkbox" id="inlineMathCardsToggle" /><span>编辑器内嵌公式卡片</span></label>
+              <label class="studio-menu-toggle"><input type="checkbox" id="pdfPaperFilterToggle" /><span>PDF 深夜/护眼反色底纸</span></label>
+              <label class="studio-menu-toggle"><input type="checkbox" id="autoSnapshotToggle" /><span>编译成功自动存快照</span></label>
+            </div>
+          </div>
+          <button class="button subtle" id="openProjectTop" title="打开或切换项目文件夹">打开项目</button>
+          <button class="button subtle topbar-close-btn" id="topbarClose" type="button">收起菜单</button>
+        </div>
+        <button class="topbar-more-btn" id="topbarMore" type="button" aria-haspopup="true" aria-expanded="false" title="自动保存 / 打开项目">···</button>
+        <button class="button subtle" id="saveButton" disabled>保存 <kbd>⌘S</kbd></button>
+        <button class="button primary" id="compileButton" disabled><span class="play-icon">▶</span> 编译 PDF <kbd class="primary-kbd">⌘↵</kbd></button>
+        <button class="button danger" id="cancelCompileButton" type="button" hidden title="中断正在进行的 Tectonic 编译，不用等它跑完">■ 取消编译</button>
+      </div>
+    </header>
+    <div class="server-offline-bar" id="serverOfflineBar" hidden>
+      <span>🔌 本地砚台服务连接已断开，请尝试重连或重新打开砚台.app</span>
+      <button type="button" class="paste-table-btn primary" id="reconnectServerBtn">↻ 重新连接</button>
+    </div>
+    <div class="workspace" id="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-heading">
+          <div class="sidebar-ViewTabs" role="tablist" aria-label="侧栏视图">
+            <button class="sidebar-tab active" data-side="files" title="查看项目文件列表">文件</button>
+            <button class="sidebar-tab" data-side="outline" title="查看章节结构大纲">大纲 <span id="outlineCount"></span></button>
+          </div>
+          <div class="sidebar-actions">
+            <button class="icon-button" id="quickOpenBtn" title="快速打开文件或章节 (⌘P)" aria-label="快速打开">⚡</button>
+            <button class="icon-button" id="searchProjectBtn" title="跨文件搜索 (⌘⇧F)" aria-label="跨文件搜索">🔍</button>
+            <button class="icon-button" id="revealFinder" title="在 Finder 中打开项目文件夹" aria-label="在 Finder 中打开">📂</button>
+            <button class="icon-button" id="refreshTree" title="刷新文件列表" aria-label="刷新文件列表">↻</button>
+          </div>
+        </div>
+        <div id="filesSidePane" class="side-pane">
+          <div class="project-path" id="projectPath">打开本机文件夹后，文件会显示在这里。</div>
+          <div class="tree-filter-wrap" id="treeFilterWrap" hidden>
+            <input type="search" id="treeFilterInput" placeholder="过滤文件名…" aria-label="过滤项目文件" />
+          </div>
+          <div class="tree" id="fileTree"></div>
+          <button class="sidebar-add" id="newFile">＋ 新建 .tex / .bib 文件</button>
+          <div class="sidebar-bottom" id="templatesSection">
+            <button type="button" class="mini-heading-toggle" id="toggleTemplatesBtn" aria-expanded="true">
+              <span>从模板开始</span>
+              <span class="template-fold-arrow" id="templatesFoldArrow">▾</span>
+            </button>
+            <div class="templates-body" id="templatesBody">
+              <button type="button" class="template-button" data-template="tutorial"><span class="template-icon tutorial">练</span><span>交互式新手练习<small>自带公式 · 三线表 · 讲解注释</small></span><span class="chevron">›</span></button>
+              <button type="button" class="template-button" id="sidebarFirstPaper"><span class="template-icon">文</span><span>写第一篇论文<small>填入正文，直接预览</small></span><span class="chevron">›</span></button>
+              <button type="button" class="template-button" data-template="thesis"><span class="template-icon thesis">毕</span><span>毕业论文多章节<small>分章节 \input · 完整结构</small></span><span class="chevron">›</span></button>
+              <button type="button" class="template-button" data-template="beamer"><span class="template-icon beamer">PPT</span><span>组会 / 答辩幻灯片<small>16:9 中文 Beamer 演示</small></span><span class="chevron">›</span></button>
+              <button type="button" class="template-button" data-template="chinese"><span class="template-icon">中</span><span>中文论文<small>章节 · 摘要 · 目录</small></span><span class="chevron">›</span></button>
+              <button type="button" class="template-button" data-template="english"><span class="template-icon english">EN</span><span>英文论文<small>Article 起步结构</small></span><span class="chevron">›</span></button>
+            </div>
+          </div>
+        </div>
+        <div id="outlineSidePane" class="side-pane" hidden>
+          <div class="outline-scope-bar">
+            <button type="button" class="scope-chip active" data-outline-scope="project">全篇大纲</button>
+            <button type="button" class="scope-chip" data-outline-scope="file">当前文件</button>
+          </div>
+          <div class="tree-filter-wrap" id="outlineFilterWrap" hidden>
+            <input type="search" id="outlineFilterInput" placeholder="过滤章节标题…" aria-label="过滤章节大纲" />
+          </div>
+          <div class="tree outline-tree" id="outlineTree"></div>
+        </div>
+      </aside>
+      <main class="editor-panel">
+        <div class="panel-toolbar editor-toolbar">
+          <div class="file-tab" id="fileTab"><span class="file-tab-icon">T</span><span>未打开文件</span></div>
+          <div class="toolbar-spacer"></div>
+          <div class="editor-tools-group">
+            <button type="button" class="toolbar-chip" id="syncToPdfBtn" title="在右侧 PDF 中定位当前光标所在位置 (⌘J)" disabled>定位 PDF</button>
+            <button type="button" class="toolbar-chip" id="snippetCompileBtn" title="只编译当前选中的公式或段落进行极速预览 (⌘L)" disabled>选段预览</button>
+            <button type="button" class="toolbar-chip" id="beautifySourceBtn" title="一键整理缩进、对齐表格/公式 & 列、优化中英文间距 (⌘⇧I)" disabled>✨ 美化</button>
+            <button type="button" class="toolbar-chip" id="focusModeBtn" title="切换专注写作模式，收起侧栏与右侧栏 (⌘⇧\)" aria-pressed="false">专注</button>
+            <div class="font-sizer" title="调整编辑器字号">
+              <button type="button" id="fontSmaller" aria-label="缩小字号">A-</button>
+              <button type="button" id="fontLarger" aria-label="放大字号">A+</button>
+            </div>
+          </div>
+          <label class="root-picker">主文件 <select id="rootFile" aria-label="选择编译主文件"></select></label>
+        </div>
+        <div class="open-tabs-bar" id="openTabsBar" hidden role="tablist" aria-label="已打开的文件标签"></div>
+        <div class="section-breadcrumb" id="sectionBreadcrumb" hidden aria-label="当前章节位置"></div>
+        <div class="quickbar">
+          <button data-snippet="section" title="插入章节 \section">章节</button>
+          <button data-snippet="bold" title="加粗 (⌘B)"><strong>B</strong></button>
+          <button data-snippet="italic" title="斜体 (⌘I)"><em>I</em></button>
+          <button data-snippet="inlineMath" title="行内公式 (⌘M)">公式</button>
+          <button data-snippet="figure" title="快速插入图片浮动体">图片</button>
+          <button data-snippet="tableQuick" title="插入学术三线表模板">表格</button>
+          <button data-snippet="cite" title="插入文献引用并展开自动补全">引用</button>
+          <div class="quickbar-more-anchor">
+            <button type="button" class="quickbar-more-btn" id="quickbarMoreBtn" aria-haspopup="true" aria-expanded="false" title="更多插入项：小节、行间公式、列表、交叉引用、脚注">⋯</button>
+            <div class="quickbar-more-menu" id="quickbarMoreMenu" role="menu" hidden>
+              <button type="button" data-snippet="subsection">小节 (subsection)</button>
+              <button type="button" data-snippet="math">带编号行间公式</button>
+              <button type="button" data-snippet="itemize">无序列表</button>
+              <button type="button" data-snippet="enumerate">有序列表</button>
+              <button type="button" data-snippet="ref">交叉引用 (
+ef)</button>
+              <button type="button" data-snippet="footnote">脚注 (ootnote)</button>
+            </div>
+          </div>
+          <span class="quickbar-tip">粘贴 Excel / 图片 / DOI 自动识别 · ⌘K 命令</span>
+        </div>
+        <div class="undo-action-bar" id="undoActionBar" hidden>
+          <span id="undoActionText"></span>
+          <div class="conflict-actions">
+            <button type="button" class="paste-table-btn primary" id="undoActionBtn">↩ 一键撤销</button>
+            <button type="button" class="paste-table-btn" id="undoActionDismiss">知道了</button>
+          </div>
+        </div>
+        <div class="conflict-bar" id="conflictBar" hidden>
+          <span>⚠️ 该文件已在其他程序中被修改，直接保存会覆盖外部改动。</span>
+          <div class="conflict-actions">
+            <button type="button" class="conflict-btn" id="compareConflictDiffBtn">🔍 对比磁盘差异</button>
+            <button type="button" class="conflict-btn" id="keepEditingConflict">继续编辑当前内容</button>
+            <button type="button" class="conflict-btn" id="reloadConflictFile">重新加载磁盘版本</button>
+            <button type="button" class="conflict-btn primary" id="forceSaveConflictFile">覆盖磁盘</button>
+          </div>
+        </div>
+        <div class="paste-table-bar" id="pasteTableBar" hidden>
+          <span id="pasteTableSummary">📋 检测到多行表格数据，是否直接转为学术三线表？</span>
+          <div class="conflict-actions">
+            <button type="button" class="paste-table-btn primary" id="convertPastedTableBtn">一键转为三线表</button>
+            <button type="button" class="paste-table-btn" id="openPastedTableDesignerBtn">进表格设计器</button>
+            <button type="button" class="paste-table-btn" id="dismissPastedTableBtn">保留纯文本</button>
+          </div>
+        </div>
+        <div class="editor-wrap">
+          <div id="editor"></div>
+          <div class="selection-toolbar" id="selectionToolbar" hidden role="toolbar" aria-label="选区快捷排版">
+            <button type="button" data-sel-act="bold" title="加粗 (⌘B)"><strong>B</strong></button>
+            <button type="button" data-sel-act="italic" title="斜体 (⌘I)"><em>I</em></button>
+            <button type="button" data-sel-act="underline" title="下划线 \underline"><u>U</u></button>
+            <button type="button" data-sel-act="code" title="等宽代码 \texttt">&lt;/&gt;</button>
+            <button type="button" data-sel-act="red" title="标红高亮 \textcolor{red}（需 xcolor）" class="sel-red-btn">红</button>
+            <button type="button" data-sel-act="inlineMath" title="行内公式 (⌘M)">$</button>
+            <button type="button" data-sel-act="comment" title="切换 % 注释 (⌘/)">%</button>
+            <button type="button" data-sel-act="snippet" title="极速编译预览所选片段 (⌘L)">⚡ 预览</button>
+          </div>
+          <div class="live-math-bar" id="liveMathBar" hidden>
+            <span class="live-math-badge" id="liveMathBadge">∑ 实时公式</span>
+            <div class="live-math-render" id="liveMathRender"></div>
+            <div class="live-math-actions">
+              <button type="button" class="mini-action-btn" id="liveMathSnippetBtn" title="调用 Tectonic 按项目真实字体精排此公式 (⌘L)">⚡ 精排</button>
+              <button type="button" class="mini-action-btn" id="liveMathCloseBtn" title="暂时关闭实时公式预览（可在「工具」重新开启）">×</button>
+            </div>
+          </div>
+          <div class="empty-editor" id="emptyEditor">
+            <div class="empty-illustration">∑</div>
+            <h1>从第一段开始写论文</h1>
+            <p>填入题目和正文，就能看到排版好的中文论文。</p>
+            <div class="empty-paper-actions">
+              <button type="button" class="button primary" id="startFirstPaper">写第一篇论文</button>
+              <button type="button" class="button secondary" id="startTutorialPaper">🎓 体验交互式练习论文</button>
+              <button type="button" class="button subtle" id="emptyOpen">打开已有论文</button>
+            </div>
+            <div class="empty-guide-link-row">
+              <button type="button" class="text-button" id="emptyGuideBtn">📖 3 分钟新手教程</button>
+              <span class="empty-dot-sep">·</span>
+              <button type="button" class="text-button" id="emptyTemplatesBtn">🎨 预览全部论文与幻灯片模板</button>
+            </div>
+            <div id="recentProjectsEmpty" class="recent-projects-empty" hidden></div>
+            <div class="empty-hint">论文保存在你选择的本机文件夹中</div>
+          </div>
+        </div>
+        <div class="editor-footer">
+          <div class="footer-left">
+            <span id="fileStatus">等待打开文件</span>
+            <button type="button" id="cursorPos" class="footer-cursor-btn" title="点击跳转到指定行号" hidden>行 1, 列 1</button>
+          </div>
+          <div class="footer-right">
+            <button type="button" id="liveLintBadge" class="footer-lint-btn" title="点击查看本页全部实时语法建议并支持一键修复" hidden></button>
+            <div class="live-lint-popover" id="liveLintPopover" hidden></div>
+            <button type="button" id="pdfSyncFooterBadge" class="footer-pdf-btn" title="当前 PDF 与正文同步状态" hidden></button>
+            <button type="button" id="wordCount" class="footer-stats footer-stats-btn" title="点击查看各章节字数分布与本次写作进度"></button>
+            <div class="stats-popover" id="statsPopover" hidden></div>
+            <button type="button" class="footer-help-btn" id="commandPaletteBtn" title="打开命令面板 (⌘K)，支持 >命令 / @文献 / #标签 / :行号">⌘K 命令</button>
+            <button type="button" class="footer-help-btn" id="shortcutsHelpBtn" title="查看全部快捷键与 LaTeX 写作技巧 (⌘?)">⌨ 快捷键</button>
+            <button type="button" class="footer-help-btn" id="footerGuideBtn" title="打开内置新手教程与场景直达">教程</button>
+          </div>
+        </div>
+      </main>
+      <div class="resizer" id="panelResizer" title="拖拽调整分栏宽度 · 双击恢复默认比例" aria-label="调整分栏宽度"></div>
+      <section class="inspector">
+        <div class="inspector-tabs" role="tablist" aria-label="右侧面板">
+          <button data-tab="preview" class="active">PDF 预览</button><button data-tab="insert">插入工具</button><button data-tab="references">引用 <span id="refTotalCount"></span></button><button data-tab="logs">编译日志 <span id="errorCount"></span></button>
+        </div>
+        <div class="inspector-content preview-pane" id="previewPane">
+          <div class="preview-toolbar">
+            <span id="previewCaption" title="双击 PDF 页面任意位置可反向定位到 LaTeX 源码">尚未编译</span>
+            <div class="preview-controls" id="previewControls" hidden>
+              <button id="previousPage" title="上一页">‹</button>
+              <span class="page-jumper"><input id="pageInput" type="number" min="1" value="1" aria-label="页码" /> / <span id="pageTotal">1</span></span>
+              <button id="nextPage" title="下一页">›</button>
+              <span class="control-divider"></span>
+              <button id="zoomOut" title="缩小">−</button>
+              <button id="zoomReset" class="zoom-label" title="点击切换适应页宽 / 整页">100%</button>
+              <button id="zoomIn" title="放大">＋</button>
+              <span class="control-divider"></span>
+              <button id="togglePdfMode" class="mode-toggle" title="切换连续滚动窗口与单页模式">滚动</button>
+              <button id="pdfSearchToggle" class="mode-toggle" type="button" title="在 PDF 预览中查找文字" aria-label="在 PDF 中查找文字" aria-expanded="false">🔍</button>
+            </div>
+            <div class="preview-actions" id="previewActions" hidden>
+              <a id="downloadPdf" class="preview-action-btn primary" download title="下载/导出当前终版 PDF 文件">导出 ↓</a>
+              <button id="revealPdf" class="preview-action-btn icon-only" type="button" title="在 macOS Finder 中直接高亮选中此 PDF 文件" aria-label="在 Finder 中定位 PDF">📂</button>
+              <button id="cleanBuildTop" class="preview-action-btn danger icon-only" type="button" title="一键删除 .latex-tools/build 下的过程 PDF 与日志缓存" aria-label="清理编译缓存">🗑️</button>
+              <a id="openPdf" class="preview-action-btn icon-only" target="_blank" rel="noopener" title="在浏览器新标签页打开 PDF" aria-label="在新标签页打开 PDF">↗</a>
+            </div>
+          </div>
+          <div class="pdf-search-bar" id="pdfSearchBar" hidden>
+            <input id="pdfSearchInput" type="search" placeholder="在 PDF 中查找文字…" autocomplete="off" aria-label="在 PDF 中查找文字" />
+            <span id="pdfSearchMeta" class="pdf-search-meta"></span>
+            <button type="button" class="pdf-search-nav" id="pdfSearchPrev" title="上一处匹配 (⇧⏎)" aria-label="上一处匹配">↑</button>
+            <button type="button" class="pdf-search-nav" id="pdfSearchNext" title="下一处匹配 (⏎)" aria-label="下一处匹配">↓</button>
+            <button type="button" class="pdf-search-nav" id="pdfSearchClose" title="关闭查找 (Esc)" aria-label="关闭 PDF 查找">×</button>
+          </div>
+          <div class="snippet-banner" id="snippetBanner" hidden>
+            <span id="snippetBannerText">⚡ 当前为选段极速预览</span>
+            <div class="snippet-banner-actions">
+              <button type="button" class="snippet-btn" id="snippetBackToLine">跳回选段源码</button>
+              <button type="button" class="snippet-btn primary" id="exitSnippetPreview">返回全文 PDF</button>
+            </div>
+          </div>
+          <div class="pdf-stage" id="pdfStage" tabindex="0"><div class="preview-empty"><div class="preview-paper"><span></span><span></span><span></span><span></span></div><h2>预览你的论文</h2><p>选择主文件并点击“编译 PDF”（或选中片段按 ⌘L 极速预览）。</p></div></div>
+        </div>
+        <div class="inspector-content" id="insertPane" hidden>
+          <div class="pane-intro"><h2>把想法写成 LaTeX</h2><p>填写内容，代码会插入编辑器当前光标位置。</p></div>
+          <div class="tool-card">
+            <div class="tool-title"><span class="tool-symbol">∑</span><div><strong>公式</strong><small>支持中文搜符号 · 0ms 实时预览</small></div></div>
+            <div class="math-search-row">
+              <input id="mathSearchInput" type="search" placeholder="中文或命令搜符号：积分、求和、分数、偏导、矩阵、约等于…" autocomplete="off" aria-label="搜索数学符号" />
+            </div>
+            <div class="math-cat-tabs" id="mathCatTabs">
+              <button type="button" class="active" data-math-cat="common">常用</button>
+              <button type="button" data-math-cat="greek">希腊字母</button>
+              <button type="button" data-math-cat="matrix">矩阵/结构</button>
+              <button type="button" data-math-cat="relation">关系/箭头</button>
+              <button type="button" data-math-cat="templates">论文模板</button>
+            </div>
+            <div class="math-palette" id="mathPalette"></div>
+            <label>公式内容（在框内按 ⌘↵ 可直接插入）<textarea id="equationInput" rows="3" placeholder="E = mc^2"></textarea></label>
+            <div class="formula-live-wrap" id="formulaLivePreviewWrap" hidden>
+              <span class="formula-live-label">KaTeX 实时预览</span>
+              <div class="formula-live-render" id="formulaLivePreview"></div>
+            </div>
+            <div class="form-row"><label>标签（可选）<input id="equationLabel" placeholder="eq:energy" /></label><label>形式<select id="equationMode"><option value="equation">带编号 (equation)</option><option value="align">多行对齐 (align)</option><option value="display">不编号 (\[ \])</option><option value="inline">行内公式 ($ $)</option></select></label></div>
+            <div class="tool-btn-row">
+              <button class="button secondary" id="insertEquation" type="button">插入完整公式环境</button>
+              <button class="button subtle" id="insertMathDirect" type="button" title="不包环境，仅把上方公式内容插入当前光标处">仅插入内容</button>
+              <button class="button subtle" id="previewMathBtn" type="button" title="使用项目导言区极速编译预览上方公式">⚡ 预览</button>
+            </div>
+          </div>
+          <div class="tool-card">
+            <div class="tool-title">
+              <span class="tool-symbol">▦</span>
+              <div><strong>表格</strong><small>支持 Excel 粘贴 · 双向读取编辑</small></div>
+              <div class="tool-title-actions">
+                <button type="button" class="mini-action-btn" id="loadCursorTableBtn" title="把编辑器光标所在的 tabular 表格读入网格可视化修改">↗ 读光标表</button>
+                <button type="button" class="mini-action-btn" id="formatTableBtn" title="一键对齐光标所在 LaTeX 表格各列的 & 符号">对齐</button>
+                <button type="button" class="mini-action-btn" id="pasteTableBtn" title="从剪贴板读取 Excel / TSV / CSV 表格数据自动填充">📋 粘贴</button>
+                <button type="button" class="mini-action-btn" id="clearTableBtn" title="清空当前表格数据">清空</button>
+              </div>
+            </div>
+            <div class="table-edit-banner" id="tableEditBanner" hidden>
+              <span id="tableEditBannerText">正在可视化修改原表格</span>
+              <button type="button" class="mini-action-btn" id="cancelTableEditBtn">退出编辑</button>
+            </div>
+            <div class="form-row">
+              <label>行数<div class="stepper-row"><button type="button" class="mini-action-btn" id="tableRowMinus" title="减少一行">−行</button><input id="tableRows" type="number" min="1" max="30" value="3" /><button type="button" class="mini-action-btn" id="tableRowPlus" title="增加一行">＋行</button></div></label>
+              <label>列数<div class="stepper-row"><button type="button" class="mini-action-btn" id="tableColMinus" title="减少一列">−列</button><input id="tableCols" type="number" min="1" max="12" value="3" /><button type="button" class="mini-action-btn" id="tableColPlus" title="增加一列">＋列</button></div></label>
+            </div>
+            <div class="form-row">
+              <label>样式<select id="tableStyle"><option value="booktabs">学术三线表 (booktabs 推荐)</option><option value="grid">全边框表格 (hline)</option></select></label>
+              <label>对齐<select id="tableAlign"><option value="c">居中 (c)</option><option value="l">左对齐 (l)</option><option value="r">右对齐 (r)</option></select></label>
+            </div>
+            <div id="tableGrid" class="table-grid" title="在任意单元格内按 ⌘V 可直接粘贴 Excel 多行多列数据"></div>
+            <div class="form-row"><label>标题<input id="tableCaption" placeholder="实验结果对比" /></label><label>标签<input id="tableLabel" placeholder="tab:results" /></label></div>
+            <label class="inline-check"><input type="checkbox" id="tableAutoEscape" checked /><span>自动转义单元格中的 % _ & #（保留 $公式$）</span></label>
+            <button class="button secondary full" id="insertTable">插入表格</button>
+          </div>
+          <div class="tool-card"><div class="tool-title"><span class="tool-symbol">▧</span><div><strong>图片</strong><small>导入项目、预览并滑块调宽</small></div><div class="tool-title-actions"><button type="button" class="mini-action-btn" id="liveImgWidthBtn" title="读取光标处 \includegraphics，拖动下方滑块实时改宽度">↗ 调光标图宽</button></div></div>
+            <label>项目图片<select id="imageSelect"></select></label>
+            <div id="imageThumbWrap" class="image-thumb-wrap" hidden><img id="imageThumb" alt="图片预览" /><span id="imageThumbMeta"></span></div>
+            <label class="upload-control">＋ 导入图片到 figures/（或直接粘贴/拖入编辑器） <input id="imageUpload" type="file" accept=".png,.jpg,.jpeg,.pdf,.eps,.svg" /></label>
+            <div class="form-row"><label>标题<input id="imageCaption" placeholder="系统架构与实验流程" /></label><label>标签<input id="imageLabel" placeholder="fig:workflow" /></label></div>
+            <label class="img-width-label">
+              <span class="img-width-head"><span>宽度</span><strong id="imageWidthVal">80% (0.80linewidth)</strong></span>
+              <input id="imageWidth" type="range" min="0.2" max="1" step="0.05" value="0.8" />
+              <div class="img-width-presets" id="imageWidthPresets">
+                <button type="button" data-img-w="0.5">50%</button>
+                <button type="button" data-img-w="0.7">70%</button>
+                <button type="button" data-img-w="0.8">80%</button>
+                <button type="button" data-img-w="1">100%</button>
+              </div>
+            </label>
+            <button class="button secondary full" id="insertImage">插入图片</button>
+          </div>
+        </div>
+        <div class="inspector-content" id="referencesPane" hidden>
+          <div class="pane-intro">
+            <div class="pane-intro-top">
+              <h2>引用与论文体检</h2>
+              <div class="ref-top-controls">
+                <select id="citeCmdSelect" class="cite-cmd-select" title="点击文献卡片时插入的引用命令" aria-label="默认引用命令">
+                  <option value="cite">\cite</option>
+                  <option value="citep">\citep</option>
+                  <option value="citet">\citet</option>
+                  <option value="parencite">\parencite</option>
+                  <option value="textcite">\textcite</option>
+                </select>
+                <button class="text-button" id="refreshReferences">刷新 ↻</button>
+              </div>
+            </div>
+            <p>点击条目插入引用，点右侧 <code>↗</code> 跳定义。支持不离开正文直接导入 BibTeX。</p>
+            <div class="bib-quick-add">
+              <button type="button" class="bib-import-trigger" id="toggleBibImportBtn">📋 粘贴 / 导入 BibTeX</button>
+              <button type="button" data-bib-kind="article">＋期刊</button>
+              <button type="button" data-bib-kind="inproceedings">＋会议</button>
+              <button type="button" data-bib-kind="book">＋书籍</button>
+              <button type="button" data-bib-kind="phdthesis">＋学位论文</button>
+              <button type="button" data-bib-kind="misc">＋预印本</button>
+            </div>
+            <div class="bib-import-box" id="bibImportBox" hidden>
+              <div class="bib-import-tabs">
+                <button type="button" class="scope-chip active" data-bib-import-tab="paste">粘贴 BibTeX</button>
+                <button type="button" class="scope-chip" data-bib-import-tab="fetch">🌐 DOI / arXiv</button>
+                <button type="button" class="scope-chip" data-bib-import-tab="form">快速填表</button>
+              </div>
+              <div id="bibImportPastePane">
+                <textarea id="bibImportRaw" rows="5" placeholder="从 Google Scholar / 知网 / Zotero / arXiv 复制一条或多条 @article{...} 粘贴到这里"></textarea>
+              </div>
+              <div id="bibImportFetchPane" hidden>
+                <div class="bib-fetch-row">
+                  <input id="bibFetchInput" type="text" placeholder="粘贴 DOI（如 10.1145/...）或 arXiv 编号/链接（如 1706.03762）" autocomplete="off" />
+                  <button type="button" class="button secondary" id="bibFetchBtn">获取</button>
+                </div>
+                <small class="bib-fetch-hint">仅连接 doi.org 与 export.arxiv.org 拉取元数据，获取后自动填入 BibTeX 供核对与一键插入。</small>
+              </div>
+              <div id="bibImportFormPane" hidden>
+                <div class="form-row">
+                  <label>类型<select id="bibFormType"><option value="article">期刊 (@article)</option><option value="inproceedings">会议 (@inproceedings)</option><option value="book">书籍 (@book)</option><option value="phdthesis">学位论文 (@phdthesis)</option><option value="misc">预印本/网页 (@misc)</option></select></label>
+                  <label>引用 Key<input id="bibFormKey" placeholder="留空自动生成，如 zhang2025" /></label>
+                </div>
+                <label class="bib-field">标题<input id="bibFormTitle" placeholder="论文题目" /></label>
+                <div class="form-row">
+                  <label>作者<input id="bibFormAuthor" placeholder="张三 and 李四" /></label>
+                  <label>年份<input id="bibFormYear" placeholder="2026" value="2026" /></label>
+                </div>
+                <label class="bib-field">期刊 / 会议 / 出版社<input id="bibFormVenue" placeholder="例如：计算机学报 / NeurIPS" /></label>
+              </div>
+              <div class="bib-import-actions">
+                <button type="button" class="button secondary" id="bibImportSaveInsertBtn">保存并插入引用</button>
+                <button type="button" class="button subtle" id="bibImportSaveOnlyBtn">仅存入 .bib</button>
+                <button type="button" class="text-button" id="bibImportCancelBtn">收起</button>
+              </div>
+            </div>
+            <input type="search" id="referenceSearch" class="search-input" placeholder="搜索文献 key、标题、作者或标签…" />
+            <div class="log-filter-bar ref-filter-bar" id="refFilterBar" hidden>
+              <button type="button" class="scope-chip active" data-ref-filter="all">全部</button>
+              <button type="button" class="scope-chip" data-ref-filter="health">🩺 体检问题</button>
+              <button type="button" class="scope-chip" data-ref-filter="todos">📝 待办</button>
+              <button type="button" class="scope-chip" data-ref-filter="uncited">未引用文献</button>
+              <button type="button" class="scope-chip" data-ref-filter="duplicate">重复标签</button>
+            </div>
+          </div>
+          <div class="reference-section" id="healthSection" hidden><h3>论文预检与待办 <span id="healthCount">0</span></h3><div id="healthList" class="reference-list"></div></div>
+          <div class="reference-section" id="bibSection"><h3>文献条目 <span id="bibCount">0</span></h3><div id="bibList" class="reference-list"></div></div>
+          <div class="reference-section" id="labelSection"><h3>交叉引用 <span id="labelCount">0</span></h3><div id="labelList" class="reference-list"></div></div>
+        </div>
+        <div class="inspector-content log-pane" id="logsPane" hidden>
+          <div class="pane-intro">
+            <div class="pane-intro-top">
+              <h2>编译结果</h2>
+              <div class="log-top-actions">
+                <button class="text-button" id="copyRawLog" type="button">复制日志</button>
+                <button class="text-button danger-text" id="cleanBuildLogs" type="button">清理缓存 🗑️</button>
+              </div>
+            </div>
+            <p id="compileSummary">编译后会在这里显示错误与完整输出。</p>
+            <div id="compileHistoryBar" class="compile-history-bar" hidden></div>
+            <p class="build-storage-note">提示：编译报错行会在编辑器左侧标出提示点，按 <kbd>⌘⇧E</kbd> 可逐条跳到报错位置。</p>
+            <div class="log-filter-bar" id="logFilterBar" hidden>
+              <button type="button" class="scope-chip active" data-log-filter="all">全部</button>
+              <button type="button" class="scope-chip" data-log-filter="error">仅错误</button>
+              <button type="button" class="scope-chip" data-log-filter="warning">仅提示</button>
+            </div>
+            <div class="fix-all-diags-bar" id="fixAllDiagsBar" hidden>
+              <button type="button" class="diag-fix-btn fix-all-btn" id="fixAllDiagsBtn">⚡ 一键修复全部可自动修复项</button>
+            </div>
+          </div>
+          <div id="diagnostics" class="diagnostics"></div>
+          <div class="log-heading">原始输出</div><pre id="rawLog">暂无编译记录。</pre>
+        </div>
+      </section>
+    </div>

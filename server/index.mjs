@@ -1,3 +1,4 @@
+import { atomicSave } from './save.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -503,11 +504,11 @@ async function scanFiles(root) {
     let entries;
     try { entries = await fs.readdir(directory, { withFileTypes: true }); }
     catch { return; }
-    entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    const subdirs = [];
     for (const entry of entries) {
       if (entry.name.startsWith('.') || ignoredNames.has(entry.name)) continue;
       const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) { await walk(absolute, depth + 1); continue; }
+      if (entry.isDirectory()) { subdirs.push(absolute); continue; }
       if (!entry.isFile()) continue;
       if (result.length >= fileIndexLimit) { truncated = true; continue; }
       const ext = path.extname(entry.name).toLowerCase();
@@ -516,6 +517,9 @@ async function scanFiles(root) {
         path: path.relative(root, absolute).split(path.sep).join('/'),
         type: editableExtensions.has(ext) ? 'text' : 'image'
       });
+    }
+    if (subdirs.length) {
+      await Promise.all(subdirs.map(sub => walk(sub, depth + 1)));
     }
   };
   await walk(root, 0);
@@ -655,6 +659,242 @@ Start writing here.
 \end{document}
 `,
     'references.bib': '% Add BibTeX entries here, e.g. @article{key, ...}\n'
+  },
+  tutorial: {
+    'main.tex': String.raw`% ============================================================
+% 欢迎使用「砚台 · LaTeX 写作台」交互式新手练习论文！
+% 操作提示：
+%   1. 点右上角绿色按钮「▶ 编译 PDF」（或按 ⌘+Enter）立刻查看排版效果
+%   2. 把光标放进下面的公式里，观察编辑器底部的 0ms 实时公式预览条
+%   3. 把鼠标悬停在 \eqref{eq:demo} 或 \cite{vaswani2017} 上体验悬停预览
+%   4. 光标停在 \label{eq:demo} 上按 F2，体验全篇同步重命名
+%   5. 点编辑器顶部「✨ 美化源码」（⌘⇧I），一键整理缩进与表格对齐
+% ============================================================
+
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}
+
+\title{砚台新手练习论文：零基础 3 分钟体验 LaTeX 排版}
+\author{你的名字}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+这是一份可以直接编译的中文练习论文。在 LaTeX 中，你只需要专注撰写文字、公式和表格，章节编号、目录、公式编号与参考文献都会自动排成出版级 PDF。段落之间只要空一行，就会自动另起一段。
+\end{abstract}
+
+\tableofcontents
+
+\section{快速体验正文与交叉引用}\label{sec:intro}
+
+在正文里，你可以用 \textbf{加粗}（选中文字按 ⌘B）、\emph{斜体}（⌘I）以及行内公式 $E = mc^2$（⌘M）。注意：写百分比时要写成 20\%，因为单独的百分号后面会被当成注释。
+
+你可以随时引用后文的公式~\eqref{eq:demo}、实验结果表~\ref{tab:results}，以及经典 Transformer 文献~\cite{vaswani2017}。鼠标悬停在蓝色命令上就能直接预览内容，双击右侧 PDF 任意位置可以反向跳回源码！
+
+\section{数学公式（支持 0ms 实时预览）}\label{sec:math}
+
+把光标点进下面任意一行公式，编辑器底部会自动弹出实时渲染效果；按 ⌘L 还可以只编译这一小块公式，1 秒看到真实字体效果：
+
+\begin{equation}
+  \text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) V
+  \label{eq:demo}
+\end{equation}
+
+% 试试看：点右侧「插入工具 -> 公式」，在搜索框输入中文“积分”或“求和”即可快速找符号！
+
+\section{学术三线表（支持 Excel 直接粘贴）}\label{sec:table}
+
+把光标放进下面这个表格中，点右侧「插入工具 → 表格 → ↗ 读光标表」，就可以像 Excel 一样可视化修改单元格；或者直接从 Excel 复制一块数据，在编辑器里按 ⌘V 粘贴，一键转为三线表：
+
+\begin{table}[htbp]
+  \centering
+  \caption{不同写作方式的核心体验对比}\label{tab:results}
+  \begin{tabular}{lcc}
+    \toprule
+    功能项 & 手动排版 & 砚台 LaTeX \\
+    \midrule
+    公式与图表自动编号 & 容易错乱 & 全自动同步 \\
+    Excel 数据转三线表 & 逐格调整 & 粘贴一键转换 \\
+    历史版本回退 & 另存为多个副本 & 一键快照与红绿对比 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{下一步可以做什么？}\label{sec:next}
+
+\begin{itemize}
+  \item 点顶部「📖 新手教程」随时查阅界面全图解与 10 大常见场景。
+  \item 点「工具 ▾ → 🕒 版本快照与对比」给论文拍一份本地存档。
+  \item 在底部状态栏点击字数统计，查看各章节字数占比并设定写作目标。
+  \item 写完后点「工具 ▾ → 📦 打包投稿」，一键导出干净的投稿源码包或终版 PDF。
+\end{itemize}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
+`,
+    'references.bib': String.raw`@inproceedings{vaswani2017,
+  title     = {Attention Is All You Need},
+  author    = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, {\L}ukasz and Polosukhin, Illia},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2017}
+}
+`
+  },
+  thesis: {
+    'main.tex': String.raw`\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage{amsmath,amssymb,graphicx,booktabs,geometry}
+\geometry{left=2.5cm,right=2.5cm,top=2.5cm,bottom=2.5cm}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\title{面向学术研究的模块化毕业论文模板}
+\author{作者姓名 \\ \small 学院名称 · 专业方向}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文采用多文件模块化结构组织毕业论文，将引言、研究方法、实验分析与结论拆分为独立的章节文件（位于 \texttt{sections/} 目录），便于大型论文的分工协作、快速定位与版本快照管理。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\input{sections/intro}
+\input{sections/method}
+\input{sections/experiments}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
+`,
+    'sections/intro.tex': String.raw`\section{引言}\label{sec:intro}
+
+在此阐述研究背景、问题动机与本文主要贡献。点击顶部面包屑或左侧「大纲」可在各章节间秒速跳转。
+
+针对现有研究的不足~\cite{vaswani2017}，本文提出一种系统化的分析框架，核心模型见第~\ref{sec:method} 节，实验对比见表~\ref{tab:exp}。
+`,
+    'sections/method.tex': String.raw`\section{研究方法}\label{sec:method}
+
+\subsection{问题定义}\label{sec:problem}
+
+设输入特征矩阵为 $X \in \mathbb{R}^{n \times d}$，目标优化函数可写为：
+
+\begin{equation}
+  \min_{\theta} \; \mathcal{L}(\theta) = \frac{1}{n} \sum_{i=1}^{n} \ell\bigl(f_{\theta}(x_i), y_i\bigr) + \lambda \|\theta\|_2^2
+  \label{eq:objective}
+\end{equation}
+
+其中 $\lambda > 0$ 为正则化系数。公式~\eqref{eq:objective} 的求解过程将在下一节验证。
+`,
+    'sections/experiments.tex': String.raw`\section{实验设计与结果分析}\label{sec:experiments}
+
+实验结果如表~\ref{tab:exp} 所示（可直接把 Excel 数据粘贴进编辑器一键生成类似三线表）。
+
+\begin{table}[htbp]
+  \centering
+  \caption{不同方法在基准数据集上的性能对比}\label{tab:exp}
+  \begin{tabular}{lccc}
+    \toprule
+    方法 & 准确率 (\%) & F1 分数 & 耗时 (ms) \\
+    \midrule
+    基线模型 & 84.2 & 83.6 & 18.4 \\
+    改进方法 & 89.7 & 89.1 & 15.2 \\
+    \textbf{本文方法} & \textbf{93.5} & \textbf{93.1} & \textbf{12.8} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+`,
+    'sections/conclusion.tex': String.raw`\section{结论与展望}\label{sec:conclusion}
+
+本文围绕核心问题开展了系统建模与实证检验。未来工作可进一步探索更大规模数据集与跨领域迁移能力。
+`,
+    'references.bib': String.raw`@inproceedings{vaswani2017,
+  title     = {Attention Is All You Need},
+  author    = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, {\L}ukasz and Polosukhin, Illia},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2017}
+}
+`
+  },
+  beamer: {
+    'main.tex': String.raw`\documentclass[UTF8,aspectratio=169]{ctexbeamer}
+\usetheme{Madrid}
+\usecolortheme{seagull}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+
+\title[学术汇报]{研究进展汇报与答辩演示}
+\subtitle{使用砚台 LaTeX 写作台制作}
+\author{汇报人姓名}
+\institute{某某大学 · 某某实验室}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{汇报提纲}
+  \tableofcontents
+\end{frame}
+
+\section{研究背景与动机}
+\begin{frame}{研究背景与核心问题}
+  \begin{itemize}
+    \item \textbf{背景痛点}：传统方法在复杂场景下泛化能力受限。
+    \item \textbf{核心观察}：引入结构化先验可显著降低采样复杂度。
+    \item \textbf{本文贡献}：提出高效建模框架并在多项指标上取得提升。
+  \end{itemize}
+\end{frame}
+
+\section{方法与核心公式}
+\begin{frame}{模型设计与目标函数}
+  \begin{block}{核心优化目标}
+    \begin{equation}
+      \mathcal{L}(\theta) = \mathbb{E}_{(x,y)\sim\mathcal{D}}\bigl[\ell(f_\theta(x), y)\bigr] + \lambda \|\theta\|_2^2
+    \end{equation}
+  \end{block}
+  \vspace{0.6em}
+  \begin{columns}
+    \column{0.5\textwidth}
+    \textbf{优势一：计算高效}\\
+    相比基线方法推理速度提升 30\%。
+    \column{0.5\textwidth}
+    \textbf{优势二：理论可解释}\\
+    具备清晰的收敛上界保证。
+  \end{columns}
+\end{frame}
+
+\section{实验结果}
+\begin{frame}{主要实验对比}
+  \begin{table}
+    \centering
+    \begin{tabular}{lcc}
+      \toprule
+      模型 & 准确率 (\%) & 推理延迟 (ms) \\
+      \midrule
+      Baseline & 85.4 & 19.2 \\
+      \textbf{Ours} & \textbf{93.1} & \textbf{12.6} \\
+      \bottomrule
+    \end{tabular}
+  \end{table}
+\end{frame}
+
+\section{总结}
+\begin{frame}{总结与致谢}
+  \centering
+  \Large \textbf{感谢各位老师与同学的聆听！}\\[1em]
+  \normalsize 欢迎批评指正 · Q\&A
+\end{frame}
+
+\end{document}
+`
   }
 };
 
@@ -972,67 +1212,69 @@ async function scanReferences(active, rootFile = null) {
   const refTotals = new Map();
   let cacheHits = 0;
 
-  for (const file of relevant) {
+  const resolveOneFile = async file => {
     const isBib = file.path.toLowerCase().endsWith('.bib');
     const unsaved = activeContent(buffers, file.path);
     if (unsaved !== null) {
-      if (isBib) {
-        rawBib.push(...parseBibEntries(unsaved, file.path));
-      } else {
-        const summary = parseTexSummary(unsaved, file.path);
-        texSummaries.set(file.path, summary);
-        wordCounts[file.path] = summary.wordStats;
-        rawLabels.push(...summary.labels);
-        for (const [k, c] of summary.citedKeys) citeTotals.set(k, (citeTotals.get(k) || 0) + c);
-        for (const [k, c] of summary.referencedLabels) refTotals.set(k, (refTotals.get(k) || 0) + c);
-      }
-      continue;
+      return isBib
+        ? { file, isBib: true, bibEntries: parseBibEntries(unsaved, file.path), hit: false }
+        : { file, isBib: false, texSummary: parseTexSummary(unsaved, file.path), hit: false };
     }
-
     const fullPath = path.join(root, file.path);
     let stat;
     try {
       stat = await fs.lstat(fullPath, { bigint: true });
     } catch {
       projCache.delete(file.path);
-      continue;
+      return null;
     }
     if (!stat.isFile() || stat.size > 2_000_000n) {
       projCache.delete(file.path);
-      continue;
+      return null;
     }
     const fp = `${stat.mtimeNs}-${stat.size}`;
     let entry = projCache.get(file.path);
     if (entry && entry.fingerprint === fp && entry.isBib === isBib) {
-      cacheHits++;
-    } else {
-      let content;
-      try {
-        const real = await fs.realpath(fullPath);
-        if (!inside(root, real)) {
-          projCache.delete(file.path);
-          continue;
-        }
-        content = await fs.readFile(real, 'utf8');
-      } catch {
-        projCache.delete(file.path);
-        continue;
-      }
-      entry = {
-        fingerprint: fp,
-        isBib,
-        bibEntries: isBib ? parseBibEntries(content, file.path) : null,
-        texSummary: isBib ? null : parseTexSummary(content, file.path)
-      };
-      projCache.set(file.path, entry);
+      return { file, isBib, bibEntries: entry.bibEntries, texSummary: entry.texSummary, hit: true };
     }
+    let content;
+    try {
+      const real = await fs.realpath(fullPath);
+      if (!inside(root, real)) {
+        projCache.delete(file.path);
+        return null;
+      }
+      content = await fs.readFile(real, 'utf8');
+    } catch {
+      projCache.delete(file.path);
+      return null;
+    }
+    entry = {
+      fingerprint: fp,
+      isBib,
+      bibEntries: isBib ? parseBibEntries(content, file.path) : null,
+      texSummary: isBib ? null : parseTexSummary(content, file.path)
+    };
+    projCache.set(file.path, entry);
+    return { file, isBib, bibEntries: entry.bibEntries, texSummary: entry.texSummary, hit: false };
+  };
 
-    if (isBib) {
-      rawBib.push(...entry.bibEntries);
+  // Process disk I/O and parsing in 16-way concurrent batches while merging in deterministic order
+  const resolved = [];
+  const BATCH_SIZE = 16;
+  for (let i = 0; i < relevant.length; i += BATCH_SIZE) {
+    const batch = await Promise.all(relevant.slice(i, i + BATCH_SIZE).map(resolveOneFile));
+    for (const item of batch) if (item) resolved.push(item);
+  }
+
+  for (const item of resolved) {
+    if (item.hit) cacheHits++;
+    if (item.isBib) {
+      rawBib.push(...item.bibEntries);
     } else {
-      const summary = entry.texSummary;
-      texSummaries.set(file.path, summary);
-      wordCounts[file.path] = summary.wordStats;
+      const summary = item.texSummary;
+      texSummaries.set(item.file.path, summary);
+      wordCounts[item.file.path] = summary.wordStats;
       rawLabels.push(...summary.labels);
       for (const [k, c] of summary.citedKeys) citeTotals.set(k, (citeTotals.get(k) || 0) + c);
       for (const [k, c] of summary.referencedLabels) refTotals.set(k, (refTotals.get(k) || 0) + c);
@@ -2086,7 +2328,13 @@ async function api(req, res, url) {
     if (!input.force && typeof input.mtimeMs !== 'number') fail(400, '请先重新载入文件再保存');
     const stat = await fs.stat(absolute);
     if (!input.force && typeof input.mtimeMs === 'number' && Math.abs(input.mtimeMs - stat.mtimeMs) > 1) fail(409, '文件已在其他程序中修改，请先重新打开再决定如何处理');
-    await fs.writeFile(absolute, input.content, 'utf8');
+    if (input.expectedRoot != null && input.expectedRoot !== currentProjectRoot()) fail(409, '项目已切换，请重新预览');
+    const target = await fs.realpath(absolute);
+    if (!inside(currentProjectRoot(), target)) fail(400, '文件超出项目范围');
+    if (input.expectedContent != null && await fs.readFile(target, 'utf8') !== input.expectedContent) {
+      fail(409, '文件内容已变化，请重新预览');
+    }
+    await atomicSave(target, input.content, stat);
     invalidateFileIndex();
     json(res, 200, { path: rel, mtimeMs: (await fs.stat(absolute)).mtimeMs }); return;
   }
@@ -2107,8 +2355,81 @@ async function api(req, res, url) {
     const { absolute, rel } = await projectFile(targetInput, { extensions: allAllowed });
     const lstat = await fs.lstat(absolute);
     if (lstat.isSymbolicLink() || !lstat.isFile()) fail(400, '不能删除符号链接或非普通文件');
-    await fs.unlink(absolute);
+    const trashDir = path.join(currentProjectRoot(), '.latex-tools', 'trash');
+    await fs.mkdir(trashDir, { recursive: true });
+    const realTrash = await fs.realpath(trashDir);
+    if (!inside(currentProjectRoot(), realTrash)) fail(400, '回收站路径非法');
+    const trashId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    await fs.rename(absolute, path.join(realTrash, `${trashId}.data`));
+    await fs.writeFile(path.join(realTrash, `${trashId}.json`), JSON.stringify({ rel, deletedAt: Date.now() }), 'utf8');
+    // Cap project trash at 50 most recent items so .latex-tools/trash never grows unbounded
+    try {
+      const existing = (await fs.readdir(realTrash)).filter(n => n.endsWith('.json')).sort();
+      if (existing.length > 50) {
+        for (const oldMeta of existing.slice(0, existing.length - 50)) {
+          const oldId = oldMeta.slice(0, -5);
+          await fs.unlink(path.join(realTrash, oldMeta)).catch(() => {});
+          await fs.unlink(path.join(realTrash, `${oldId}.data`)).catch(() => {});
+        }
+      }
+    } catch {}
     referenceDiskCache.get(currentProjectRoot())?.delete(rel);
+    invalidateFileIndex();
+    json(res, 200, { ok: true, path: rel, trashId, trashed: true, files: await listFiles() }); return;
+  }
+  if (route === '/api/health' && req.method === 'GET') {
+    json(res, 200, { ok: true, projectRoot: currentProjectRoot(), compiling: Boolean(compileJob) }); return;
+  }
+  if (route === '/api/trash' && req.method === 'GET') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    const trashDir = path.join(currentProjectRoot(), '.latex-tools', 'trash');
+    const realTrash = await fs.realpath(trashDir).catch(() => null);
+    if (!realTrash || !inside(currentProjectRoot(), realTrash)) { json(res, 200, { items: [] }); return; }
+    const names = await fs.readdir(realTrash).catch(() => []);
+    const metaFiles = names.filter(n => /^[0-9]+-[a-f0-9]{8}\.json$/.test(n));
+    const items = [];
+    for (const mf of metaFiles) {
+      try {
+        const trashId = mf.slice(0, -5);
+        const meta = JSON.parse(await fs.readFile(path.join(realTrash, mf), 'utf8'));
+        const st = await fs.stat(path.join(realTrash, `${trashId}.data`)).catch(() => null);
+        if (!st || !st.isFile()) continue;
+        items.push({ trashId, path: meta.rel, deletedAt: meta.deletedAt || st.mtimeMs, size: st.size });
+      } catch {}
+    }
+    items.sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0));
+    json(res, 200, { items }); return;
+  }
+  if (route === '/api/trash' && req.method === 'DELETE') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    if (compileJob) fail(409, '编译正在进行，请稍候再清空回收站');
+    const trashDir = path.join(currentProjectRoot(), '.latex-tools', 'trash');
+    const realTrash = await fs.realpath(trashDir).catch(() => null);
+    if (realTrash && inside(currentProjectRoot(), realTrash)) {
+      const names = await fs.readdir(realTrash).catch(() => []);
+      await Promise.all(names.map(n => fs.unlink(path.join(realTrash, n)).catch(() => {})));
+    }
+    json(res, 200, { ok: true, items: [] }); return;
+  }
+  if (route === '/api/file/restore-trash' && req.method === 'POST') {
+    if (!currentProjectRoot()) fail(400, '请先打开项目文件夹');
+    if (compileJob) fail(409, '编译正在进行，请稍候再恢复文件');
+    const input = await jsonBody(req);
+    const trashId = typeof input.trashId === 'string' && /^[0-9]+-[a-f0-9]{8}$/.test(input.trashId) ? input.trashId : '';
+    if (!trashId) fail(400, '回收站记录无效');
+    const trashDir = path.join(currentProjectRoot(), '.latex-tools', 'trash');
+    const realTrash = await fs.realpath(trashDir).catch(() => null);
+    if (!realTrash || !inside(currentProjectRoot(), realTrash)) fail(404, '回收站为空');
+    const metaPath = path.join(realTrash, `${trashId}.json`);
+    const dataPath = path.join(realTrash, `${trashId}.data`);
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8').catch(() => { fail(404, '找不到该回收站记录'); }));
+    const allAllowed = new Set([...editableExtensions, ...imageExtensions]);
+    const { absolute: destAbs, rel } = await projectFile(meta.rel, { create: true, extensions: allAllowed });
+    try { await fs.access(destAbs); fail(409, `${rel} 已存在，无法直接恢复`); }
+    catch (error) { if (error.status) throw error; if (error.code !== 'ENOENT') throw error; }
+    await fs.mkdir(path.dirname(destAbs), { recursive: true });
+    await fs.rename(dataPath, destAbs);
+    await fs.unlink(metaPath).catch(() => {});
     invalidateFileIndex();
     json(res, 200, { ok: true, path: rel, files: await listFiles() }); return;
   }
@@ -2169,7 +2490,14 @@ async function api(req, res, url) {
     let written = 0;
     try {
       for (const name of names) {
-        await fs.writeFile(path.join(currentProjectRoot(), name), files[name], { flag: 'wx' });
+        const target = path.join(currentProjectRoot(), name);
+        const dir = path.dirname(target);
+        if (dir !== currentProjectRoot()) {
+          await fs.mkdir(dir, { recursive: true });
+          const realDir = await fs.realpath(dir);
+          if (!inside(currentProjectRoot(), realDir)) fail(400, '模板文件路径非法');
+        }
+        await fs.writeFile(target, files[name], { flag: 'wx' });
         written += 1;
       }
     } catch (error) {
@@ -3255,7 +3583,7 @@ async function serveStatic(req, res, url) {
   const requested = path.resolve(distRoot, '.' + pathname);
   if (!inside(distRoot, requested)) fail(403, '禁止访问');
   const target = pathname === '/' ? path.join(distRoot, 'index.html') : requested;
-  const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.map': 'application/json' }[path.extname(target).toLowerCase()] || 'application/octet-stream';
+  const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.wasm': 'application/wasm', '.map': 'application/json' }[path.extname(target).toLowerCase()] || 'application/octet-stream';
   const stat = await fs.stat(target);
   if (!stat.isFile()) fail(404, '页面不存在');
   await sendFile(req, res, target, { contentType: mime, stat });
@@ -3336,7 +3664,7 @@ async function handle(req, res) {
   }
 }
 
-// stop.sh (or Ctrl+C) can arrive mid-compile. The engine lives in its own process group, so killing the group is
+// SIGTERM (or Ctrl+C) can arrive mid-compile. The engine lives in its own process group, so killing the group is
 // the only way to be sure no xelatex / xdvipdfmx is left writing into `.latex-tools/build/` after we exit.
 let shuttingDown = false;
 function shutdown(signal) {

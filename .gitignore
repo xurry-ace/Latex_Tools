@@ -3,6 +3,9 @@ dist/
 .DS_Store
 *.log
 
-Agent.md 
-
+Agent.md
 AGENTS.md
+.runtime-node/
+src-tauri/target/
+dist-app/
+src-tauri/gen/schemas/

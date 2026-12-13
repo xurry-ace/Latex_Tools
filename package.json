@@ -5,10 +5,16 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "start": "npm run build && node server/index.mjs",
+    "start": "npm run rust:server",
+    "start:node": "npm run build && node server/index.mjs",
+    "rust:build": "npm run build && (cd src-tauri && cargo build --release)",
+    "rust:server": "npm run rust:build && ./src-tauri/target/release/yantai-latex --server",
+    "app:build": "bash scripts/build-macos-app.sh",
     "test": "node --test",
     "test:e2e": "node scripts/e2e-compile.mjs",
-    "test:ui": "node scripts/smoke-ui.mjs"
+    "test:ui": "node scripts/smoke-ui.mjs",
+    "test:desktop": "node scripts/smoke-ui.mjs --desktop",
+    "app:release": "bash scripts/release-macos.sh"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.0",
