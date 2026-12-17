@@ -11,6 +11,7 @@
     "rust:server": "npm run rust:build && ./src-tauri/target/release/yantai-latex --server",
     "app:build": "bash scripts/build-macos-app.sh",
     "test": "node --test",
+    "test:rust": "YANTAI_TEST_BACKEND=rust node --test",
     "test:e2e": "node scripts/e2e-compile.mjs",
     "test:ui": "node scripts/smoke-ui.mjs",
     "test:desktop": "node scripts/smoke-ui.mjs --desktop",

@@ -1,7 +1,7 @@
 import { atomicSave } from './save.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -14,14 +14,22 @@ import { fileURLToPath } from 'node:url';
 // Shared contract with src/main.js — keep in sync (see docs/round-2026-11-12-contract.md §7).
 // Both wall clocks may be shortened through the environment: the test suite (and anyone debugging the cancel or
 // timeout path) needs to watch an engine being killed without waiting three minutes.
+// The timeouts are *silence* windows: the engine is stopped after this long without printing anything. A first
+// compile downloads fonts and packages for minutes while Tectonic keeps printing progress, and must not be killed
+// for that; a wedged engine goes quiet and is stopped as before. COMPILE_MAX_MS caps a run that never stops
+// talking (the editor waits that long, see COMPILE_MAX_MS in src/main.js).
 const COMPILE_TIMEOUT_MS = Number(process.env.YANTAI_COMPILE_TIMEOUT_MS) || 180_000;
 const SNIPPET_TIMEOUT_MS = Number(process.env.YANTAI_SNIPPET_TIMEOUT_MS) || 120_000;
+const COMPILE_MAX_MS = Number(process.env.YANTAI_COMPILE_MAX_MS) || 900_000;
+// PDFs are streamed range by range, so the cap only guards against nonsense: a thesis with high-resolution
+// figures easily passes 25 MB. Same value as PDF_MAX_BYTES in src-tauri/src/compiler.rs.
+const PDF_MAX_BYTES = 512 * 1024 * 1024;
 
 const appRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const distRoot = path.join(appRoot, 'dist');
 const port = Number(process.env.PORT || 3210);
-const editableExtensions = new Set(['.tex', '.bib', '.sty', '.cls', '.txt']);
-const textExtensions = new Set(['.tex', '.bib', '.sty', '.cls', '.txt']);
+const editableExtensions = new Set(['.tex', '.bib', '.sty', '.cls', '.bst', '.txt', '.md']);
+const textExtensions = new Set(['.tex', '.bib', '.sty', '.cls', '.bst', '.txt', '.md']);
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.pdf', '.eps', '.svg']);
 const ignoredNames = new Set(['.git', '.latex-tools', 'node_modules', '.DS_Store']);
 const tokenPattern = /^[A-Za-z0-9._-]{1,64}$/;
@@ -168,7 +176,7 @@ function run(command, args, options = {}) {
   //                  interactive error prompt waiting for input we will never send (stdin is `ignore`).
   //   user cancel  → SIGINT. That is TeX's "type `X` at the prompt" path: the engine wraps up and flushes a
   //                  readable .log, whereas SIGTERM cuts it mid-write.
-  const { timeout = 180_000, maxOutput = 2_000_000, killSignal = 'SIGTERM', cancelSignal = 'SIGINT', onSpawn = null, ...spawnOptions } = options;
+  const { timeout = 180_000, maxTimeout = 0, maxOutput = 2_000_000, killSignal = 'SIGTERM', cancelSignal = 'SIGINT', onSpawn = null, ...spawnOptions } = options;
   let cancelHandle = null;
   const promise = new Promise(resolve => {
     let child;
@@ -190,14 +198,27 @@ function run(command, args, options = {}) {
       clearTimeout(graceTimer);
       graceTimer = setTimeout(() => killTree(child, 'SIGKILL'), 5_000);
     };
-    const timer = setTimeout(() => {
+    // `timeout` is a silence window, re-armed by every chunk of output; `maxTimeout` caps the whole run.
+    let timer = null;
+    let hardTimer = null;
+    const expire = () => {
+      if (timedOut || settled) return;
       timedOut = true;
+      clearTimeout(timer);
+      clearTimeout(hardTimer);
       killTree(child, killSignal);
       escalate();
-    }, timeout);
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(expire, timeout);
+    };
+    arm();
+    if (maxTimeout > 0) hardTimer = setTimeout(expire, maxTimeout);
     // A `data` listener keeps the pipes in flowing mode; once the cap is reached the chunks are dropped on the
     // floor instead of being copied into an ever-growing string, which never applies back-pressure to the engine.
     const collect = chunk => {
+      if (!timedOut && !settled) arm();
       if (collected >= maxOutput) { clipped = true; return; }
       const chunkText = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       const room = maxOutput - collected;
@@ -208,6 +229,7 @@ function run(command, args, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(hardTimer);
       clearTimeout(graceTimer);
       pieces = [];
       resolve(result);
@@ -593,310 +615,15 @@ async function ensurePlainDirectory(directory) {
   return real;
 }
 
-const templates = {
-  chinese: {
-    'main.tex': String.raw`\documentclass[UTF8,a4paper,12pt]{ctexart}
-\usepackage{amsmath,amssymb,graphicx,booktabs}
-\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}
-\title{论文题目}
-\author{作者姓名}
-\date{\today}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-在这里撰写摘要。
-\end{abstract}
-
-\tableofcontents
-
-\section{引言}\label{sec:intro}
-在这里开始写作。公式、图片和参考文献可以通过右侧工具插入。
-
-\section{方法}
-
-\section{结果与讨论}
-
-\section{结论}
-
-% 添加引用后，取消下面两行的注释。
-% \bibliographystyle{plain}
-% \bibliography{references}
-\end{document}
-`,
-    'references.bib': '% 在这里添加 BibTeX 文献条目，例如 @article{key, ...}\n'
-  },
-  english: {
-    'main.tex': String.raw`\documentclass[a4paper,11pt]{article}
-\usepackage{amsmath,amssymb,graphicx,booktabs}
-\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}
-\title{Paper Title}
-\author{Your Name}
-\date{\today}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-Write your abstract here.
-\end{abstract}
-
-\tableofcontents
-
-\section{Introduction}\label{sec:intro}
-Start writing here.
-
-\section{Methods}
-
-\section{Results and Discussion}
-
-\section{Conclusion}
-
-% Uncomment these lines after adding citations.
-% \bibliographystyle{plain}
-% \bibliography{references}
-\end{document}
-`,
-    'references.bib': '% Add BibTeX entries here, e.g. @article{key, ...}\n'
-  },
-  tutorial: {
-    'main.tex': String.raw`% ============================================================
-% 欢迎使用「砚台 · LaTeX 写作台」交互式新手练习论文！
-% 操作提示：
-%   1. 点右上角绿色按钮「▶ 编译 PDF」（或按 ⌘+Enter）立刻查看排版效果
-%   2. 把光标放进下面的公式里，观察编辑器底部的 0ms 实时公式预览条
-%   3. 把鼠标悬停在 \eqref{eq:demo} 或 \cite{vaswani2017} 上体验悬停预览
-%   4. 光标停在 \label{eq:demo} 上按 F2，体验全篇同步重命名
-%   5. 点编辑器顶部「✨ 美化源码」（⌘⇧I），一键整理缩进与表格对齐
-% ============================================================
-
-\documentclass[UTF8,a4paper,12pt]{ctexart}
-\usepackage{amsmath,amssymb,graphicx,booktabs}
-\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}
-
-\title{砚台新手练习论文：零基础 3 分钟体验 LaTeX 排版}
-\author{你的名字}
-\date{\today}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-这是一份可以直接编译的中文练习论文。在 LaTeX 中，你只需要专注撰写文字、公式和表格，章节编号、目录、公式编号与参考文献都会自动排成出版级 PDF。段落之间只要空一行，就会自动另起一段。
-\end{abstract}
-
-\tableofcontents
-
-\section{快速体验正文与交叉引用}\label{sec:intro}
-
-在正文里，你可以用 \textbf{加粗}（选中文字按 ⌘B）、\emph{斜体}（⌘I）以及行内公式 $E = mc^2$（⌘M）。注意：写百分比时要写成 20\%，因为单独的百分号后面会被当成注释。
-
-你可以随时引用后文的公式~\eqref{eq:demo}、实验结果表~\ref{tab:results}，以及经典 Transformer 文献~\cite{vaswani2017}。鼠标悬停在蓝色命令上就能直接预览内容，双击右侧 PDF 任意位置可以反向跳回源码！
-
-\section{数学公式（支持 0ms 实时预览）}\label{sec:math}
-
-把光标点进下面任意一行公式，编辑器底部会自动弹出实时渲染效果；按 ⌘L 还可以只编译这一小块公式，1 秒看到真实字体效果：
-
-\begin{equation}
-  \text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) V
-  \label{eq:demo}
-\end{equation}
-
-% 试试看：点右侧「插入工具 -> 公式」，在搜索框输入中文“积分”或“求和”即可快速找符号！
-
-\section{学术三线表（支持 Excel 直接粘贴）}\label{sec:table}
-
-把光标放进下面这个表格中，点右侧「插入工具 → 表格 → ↗ 读光标表」，就可以像 Excel 一样可视化修改单元格；或者直接从 Excel 复制一块数据，在编辑器里按 ⌘V 粘贴，一键转为三线表：
-
-\begin{table}[htbp]
-  \centering
-  \caption{不同写作方式的核心体验对比}\label{tab:results}
-  \begin{tabular}{lcc}
-    \toprule
-    功能项 & 手动排版 & 砚台 LaTeX \\
-    \midrule
-    公式与图表自动编号 & 容易错乱 & 全自动同步 \\
-    Excel 数据转三线表 & 逐格调整 & 粘贴一键转换 \\
-    历史版本回退 & 另存为多个副本 & 一键快照与红绿对比 \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-\section{下一步可以做什么？}\label{sec:next}
-
-\begin{itemize}
-  \item 点顶部「📖 新手教程」随时查阅界面全图解与 10 大常见场景。
-  \item 点「工具 ▾ → 🕒 版本快照与对比」给论文拍一份本地存档。
-  \item 在底部状态栏点击字数统计，查看各章节字数占比并设定写作目标。
-  \item 写完后点「工具 ▾ → 📦 打包投稿」，一键导出干净的投稿源码包或终版 PDF。
-\end{itemize}
-
-\bibliographystyle{plain}
-\bibliography{references}
-\end{document}
-`,
-    'references.bib': String.raw`@inproceedings{vaswani2017,
-  title     = {Attention Is All You Need},
-  author    = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, {\L}ukasz and Polosukhin, Illia},
-  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
-  year      = {2017}
-}
-`
-  },
-  thesis: {
-    'main.tex': String.raw`\documentclass[UTF8,a4paper,12pt]{ctexart}
-\usepackage{amsmath,amssymb,graphicx,booktabs,geometry}
-\geometry{left=2.5cm,right=2.5cm,top=2.5cm,bottom=2.5cm}
-\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
-
-\title{面向学术研究的模块化毕业论文模板}
-\author{作者姓名 \\ \small 学院名称 · 专业方向}
-\date{\today}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-本文采用多文件模块化结构组织毕业论文，将引言、研究方法、实验分析与结论拆分为独立的章节文件（位于 \texttt{sections/} 目录），便于大型论文的分工协作、快速定位与版本快照管理。
-\end{abstract}
-
-\tableofcontents
-\newpage
-
-\input{sections/intro}
-\input{sections/method}
-\input{sections/experiments}
-\input{sections/conclusion}
-
-\bibliographystyle{plain}
-\bibliography{references}
-\end{document}
-`,
-    'sections/intro.tex': String.raw`\section{引言}\label{sec:intro}
-
-在此阐述研究背景、问题动机与本文主要贡献。点击顶部面包屑或左侧「大纲」可在各章节间秒速跳转。
-
-针对现有研究的不足~\cite{vaswani2017}，本文提出一种系统化的分析框架，核心模型见第~\ref{sec:method} 节，实验对比见表~\ref{tab:exp}。
-`,
-    'sections/method.tex': String.raw`\section{研究方法}\label{sec:method}
-
-\subsection{问题定义}\label{sec:problem}
-
-设输入特征矩阵为 $X \in \mathbb{R}^{n \times d}$，目标优化函数可写为：
-
-\begin{equation}
-  \min_{\theta} \; \mathcal{L}(\theta) = \frac{1}{n} \sum_{i=1}^{n} \ell\bigl(f_{\theta}(x_i), y_i\bigr) + \lambda \|\theta\|_2^2
-  \label{eq:objective}
-\end{equation}
-
-其中 $\lambda > 0$ 为正则化系数。公式~\eqref{eq:objective} 的求解过程将在下一节验证。
-`,
-    'sections/experiments.tex': String.raw`\section{实验设计与结果分析}\label{sec:experiments}
-
-实验结果如表~\ref{tab:exp} 所示（可直接把 Excel 数据粘贴进编辑器一键生成类似三线表）。
-
-\begin{table}[htbp]
-  \centering
-  \caption{不同方法在基准数据集上的性能对比}\label{tab:exp}
-  \begin{tabular}{lccc}
-    \toprule
-    方法 & 准确率 (\%) & F1 分数 & 耗时 (ms) \\
-    \midrule
-    基线模型 & 84.2 & 83.6 & 18.4 \\
-    改进方法 & 89.7 & 89.1 & 15.2 \\
-    \textbf{本文方法} & \textbf{93.5} & \textbf{93.1} & \textbf{12.8} \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-`,
-    'sections/conclusion.tex': String.raw`\section{结论与展望}\label{sec:conclusion}
-
-本文围绕核心问题开展了系统建模与实证检验。未来工作可进一步探索更大规模数据集与跨领域迁移能力。
-`,
-    'references.bib': String.raw`@inproceedings{vaswani2017,
-  title     = {Attention Is All You Need},
-  author    = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, {\L}ukasz and Polosukhin, Illia},
-  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
-  year      = {2017}
-}
-`
-  },
-  beamer: {
-    'main.tex': String.raw`\documentclass[UTF8,aspectratio=169]{ctexbeamer}
-\usetheme{Madrid}
-\usecolortheme{seagull}
-\usepackage{amsmath,amssymb,booktabs,graphicx}
-
-\title[学术汇报]{研究进展汇报与答辩演示}
-\subtitle{使用砚台 LaTeX 写作台制作}
-\author{汇报人姓名}
-\institute{某某大学 · 某某实验室}
-\date{\today}
-
-\begin{document}
-
-\begin{frame}
-  \titlepage
-\end{frame}
-
-\begin{frame}{汇报提纲}
-  \tableofcontents
-\end{frame}
-
-\section{研究背景与动机}
-\begin{frame}{研究背景与核心问题}
-  \begin{itemize}
-    \item \textbf{背景痛点}：传统方法在复杂场景下泛化能力受限。
-    \item \textbf{核心观察}：引入结构化先验可显著降低采样复杂度。
-    \item \textbf{本文贡献}：提出高效建模框架并在多项指标上取得提升。
-  \end{itemize}
-\end{frame}
-
-\section{方法与核心公式}
-\begin{frame}{模型设计与目标函数}
-  \begin{block}{核心优化目标}
-    \begin{equation}
-      \mathcal{L}(\theta) = \mathbb{E}_{(x,y)\sim\mathcal{D}}\bigl[\ell(f_\theta(x), y)\bigr] + \lambda \|\theta\|_2^2
-    \end{equation}
-  \end{block}
-  \vspace{0.6em}
-  \begin{columns}
-    \column{0.5\textwidth}
-    \textbf{优势一：计算高效}\\
-    相比基线方法推理速度提升 30\%。
-    \column{0.5\textwidth}
-    \textbf{优势二：理论可解释}\\
-    具备清晰的收敛上界保证。
-  \end{columns}
-\end{frame}
-
-\section{实验结果}
-\begin{frame}{主要实验对比}
-  \begin{table}
-    \centering
-    \begin{tabular}{lcc}
-      \toprule
-      模型 & 准确率 (\%) & 推理延迟 (ms) \\
-      \midrule
-      Baseline & 85.4 & 19.2 \\
-      \textbf{Ours} & \textbf{93.1} & \textbf{12.6} \\
-      \bottomrule
-    \end{tabular}
-  \end{table}
-\end{frame}
-
-\section{总结}
-\begin{frame}{总结与致谢}
-  \centering
-  \Large \textbf{感谢各位老师与同学的聆听！}\\[1em]
-  \normalsize 欢迎批评指正 · Q\&A
-\end{frame}
-
-\end{document}
-`
-  }
-};
+// The starter templates live as plain files under server/templates/, shared with the Rust server (which embeds
+// the same files at build time), so the two servers can never hand out different starter projects.
+const templateRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'templates');
+const templates = Object.fromEntries(
+  Object.entries(JSON.parse(readFileSync(path.join(templateRoot, 'index.json'), 'utf8'))).map(([kind, names]) => [
+    kind,
+    Object.fromEntries(names.map(name => [name, readFileSync(path.join(templateRoot, kind, name), 'utf8')]))
+  ])
+);
 
 // The first-paper form accepts ordinary prose. Replace special characters in a single
 // pass so the commands we emit are never re-escaped or interpreted as user markup.
@@ -935,8 +662,8 @@ function parseBibEntries(content, filePath) {
     const body = match[3] || '';
     const line = content.slice(0, match.index || 0).split(/\r?\n/).length;
     const field = name => {
-      const found = body.match(new RegExp(`\\b${name}\\s*=\\s*(?:\\{([^{}]*(?:\\{[^{}]*\\}[^{}]*)*)\\}|"([^"]*)")`, 'i'));
-      return (found?.[1] || found?.[2] || '').replace(/\s+/g, ' ').replace(/[{}]/g, '').trim();
+      const found = body.match(new RegExp(`\\b${name}\\s*=\\s*(?:\\{([^{}]*(?:\\{[^{}]*\\}[^{}]*)*)\\}|"([^"]*)"|([0-9]+))`, 'i'));
+      return (found?.[1] || found?.[2] || found?.[3] || '').replace(/\s+/g, ' ').replace(/[{}]/g, '').trim();
     };
     const venue = field('journal') || field('booktitle') || field('publisher') || field('school');
     entries.push({ key: match[2].trim(), type, title: field('title'), author: field('author'), year: field('year'), ...(venue ? { venue } : {}), file: filePath, line });
@@ -956,8 +683,12 @@ function computePlainWordStats(withoutComments) {
 
 const sectionHeadingRegex = /\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/;
 const sectionLevelMap = { part: 0, chapter: 0, section: 1, subsection: 2, subsubsection: 3, paragraph: 4 };
-const citeCommandRegex = /\\cite[a-zA-Z*]*(?:\s*\[[^\]]*\])*\{([^}]+)\}/g;
-const refCommandRegex = /\\(?:ref|eqref|autoref|pageref|cref|Cref|nameref)\*?\{([^}]+)\}/g;
+// Every `\…cite…` command (natbib, biblatex) and the reference commands of LaTeX, hyperref and cleveref; their
+// argument is a comma-separated key list. Shared with the rename refactor and with the Rust server.
+const citeCommandSource = String.raw`\\[a-zA-Z]*cite[a-zA-Z]*\*?(?:\s*\[[^\]]*\])*\s*\{`;
+const refCommandSource = String.raw`\\(?:ref|eqref|autoref|pageref|cref|Cref|cpageref|Cpageref|labelcref|nameref|vref|Vref|subref)\*?\s*\{`;
+const citeCommandRegex = new RegExp(`${citeCommandSource}([^}]+)\\}`, 'g');
+const refCommandRegex = new RegExp(`${refCommandSource}([^}]+)\\}`, 'g');
 const includeGraphicsRegex = /\\includegraphics(?:\s*\[[^\]]*\])*\{([^}]+)\}/g;
 const todoCommentRegex = /(?:^|(?<!\\))%\s*((?:TODO|FIXME|XXX|待补充|待修改|待完善|待确认)[\s:：-]*.*)/i;
 
@@ -1150,7 +881,7 @@ function parseTexSummary(content, filePath) {
     for (const match of clean.matchAll(citeCommandRegex)) {
       for (const rawKey of match[1].split(',')) {
         const key = rawKey.trim();
-        if (!key) continue;
+        if (!key || key === '*') continue;
         citedKeys.set(key, (citedKeys.get(key) || 0) + 1);
         if (citeOccurrences.length < 500) citeOccurrences.push({ key, file: filePath, line: index + 1 });
       }
@@ -2211,6 +1942,7 @@ async function startCompile(kind, req, res) {
       const runPromise = run('tectonic', ['-X', 'compile', '--keep-logs', '--print', ...searchArgs, '--outdir', compile.outdir, snippetTex], {
         cwd: currentProjectRoot(),
         timeout: SNIPPET_TIMEOUT_MS,
+        maxTimeout: COMPILE_MAX_MS,
         cancelSignal: engineCancelSignal,
         onSpawn: child => { job.child = child; }
       });
@@ -2236,6 +1968,7 @@ async function startCompile(kind, req, res) {
     const runPromise = run('tectonic', ['-X', 'compile', '--keep-logs', '--synctex', '--print', '-Z', `search-path=${currentProjectRoot()}`, '--outdir', compile.outdir, absolute], {
       cwd: currentProjectRoot(),
       timeout: COMPILE_TIMEOUT_MS,
+      maxTimeout: COMPILE_MAX_MS,
       cancelSignal: engineCancelSignal,
       onSpawn: child => { job.child = child; }
     });
@@ -2570,7 +2303,7 @@ async function api(req, res, url) {
       const realPdf = await fs.realpath(pdfPath);
       if (!inside(currentProjectRoot(), realPdf)) fail(400, '不能访问项目目录之外的文件');
       const stat = await fs.stat(realPdf, { bigint: true });
-      if (!stat.isFile() || stat.size === 0n || stat.size > 25_000_000n) {
+      if (!stat.isFile() || stat.size === 0n || stat.size > BigInt(PDF_MAX_BYTES)) {
         json(res, 200, { available: false, pdfUrl: null, pdfFingerprint: null, synctexAvailable: false }); return;
       }
       const pdfFingerprint = `${stat.mtimeNs}-${stat.size}`;
@@ -2616,7 +2349,7 @@ async function api(req, res, url) {
     await sendFile(req, res, checked, {
       contentType: 'application/pdf',
       disposition: url.searchParams.get('download') === '1' ? attachment : inline,
-      maxBytes: 25_000_000
+      maxBytes: PDF_MAX_BYTES
     });
     return;
   }
@@ -3078,7 +2811,7 @@ function refactorLine(line, kind, fromKey, toKey, isBib) {
   let count = 0;
   let nextCode = code;
   if (kind === 'label' && !isBib) {
-    nextCode = nextCode.replace(/(\\(?:label|ref|eqref|autoref|pageref|cref|Cref|nameref)\*?\s*\{)([^}]+)(\})/g, (m, open, inner, close) => {
+    nextCode = nextCode.replace(new RegExp(`(${refCommandSource.replace('(?:', '(?:label|')})([^}]+)(\\})`, 'g'), (m, open, inner, close) => {
       const r = replaceKeyList(inner, fromKey, toKey);
       count += r.count;
       return `${open}${r.replaced}${close}`;
@@ -3090,7 +2823,7 @@ function refactorLine(line, kind, fromKey, toKey, isBib) {
         return m;
       });
     } else {
-      nextCode = nextCode.replace(/(\\cite[a-zA-Z*]*(?:\s*\[[^\]]*\])*\{)([^}]+)(\})/g, (m, open, inner, close) => {
+      nextCode = nextCode.replace(new RegExp(`(${citeCommandSource})([^}]+)(\\})`, 'g'), (m, open, inner, close) => {
         const r = replaceKeyList(inner, fromKey, toKey);
         count += r.count;
         return `${open}${r.replaced}${close}`;

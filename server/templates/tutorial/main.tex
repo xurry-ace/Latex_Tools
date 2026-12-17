@@ -1,0 +1,74 @@
+% ============================================================
+% 欢迎使用「砚台 · LaTeX 写作台」交互式新手练习论文！
+% 操作提示：
+%   1. 点右上角绿色按钮「▶ 编译 PDF」（或按 ⌘+Enter）立刻查看排版效果
+%   2. 把光标放进下面的公式里，观察编辑器底部的 0ms 实时公式预览条
+%   3. 把鼠标悬停在 \eqref{eq:demo} 或 \cite{vaswani2017} 上体验悬停预览
+%   4. 光标停在 \label{eq:demo} 上按 F2，体验全篇同步重命名
+%   5. 点编辑器顶部「✨ 美化源码」（⌘⇧I），一键整理缩进与表格对齐
+% ============================================================
+
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}
+
+\title{砚台新手练习论文：零基础 3 分钟体验 LaTeX 排版}
+\author{你的名字}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+这是一份可以直接编译的中文练习论文。在 LaTeX 中，你只需要专注撰写文字、公式和表格，章节编号、目录、公式编号与参考文献都会自动排成出版级 PDF。段落之间只要空一行，就会自动另起一段。
+\end{abstract}
+
+\tableofcontents
+
+\section{快速体验正文与交叉引用}\label{sec:intro}
+
+在正文里，你可以用 \textbf{加粗}（选中文字按 ⌘B）、\emph{斜体}（⌘I）以及行内公式 $E = mc^2$（⌘M）。注意：写百分比时要写成 20\%，因为单独的百分号后面会被当成注释。
+
+你可以随时引用后文的公式~\eqref{eq:demo}、实验结果表~\ref{tab:results}，以及经典 Transformer 文献~\cite{vaswani2017}。鼠标悬停在蓝色命令上就能直接预览内容，双击右侧 PDF 任意位置可以反向跳回源码！
+
+\section{数学公式（支持 0ms 实时预览）}\label{sec:math}
+
+把光标点进下面任意一行公式，编辑器底部会自动弹出实时渲染效果；按 ⌘L 还可以只编译这一小块公式，1 秒看到真实字体效果：
+
+\begin{equation}
+  \text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) V
+  \label{eq:demo}
+\end{equation}
+
+% 试试看：点右侧「插入工具 -> 公式」，在搜索框输入中文“积分”或“求和”即可快速找符号！
+
+\section{学术三线表（支持 Excel 直接粘贴）}\label{sec:table}
+
+把光标放进下面这个表格中，点右侧「插入工具 → 表格 → ↗ 读光标表」，就可以像 Excel 一样可视化修改单元格；或者直接从 Excel 复制一块数据，在编辑器里按 ⌘V 粘贴，一键转为三线表：
+
+\begin{table}[htbp]
+  \centering
+  \caption{不同写作方式的核心体验对比}\label{tab:results}
+  \begin{tabular}{lcc}
+    \toprule
+    功能项 & 手动排版 & 砚台 LaTeX \\
+    \midrule
+    公式与图表自动编号 & 容易错乱 & 全自动同步 \\
+    Excel 数据转三线表 & 逐格调整 & 粘贴一键转换 \\
+    历史版本回退 & 另存为多个副本 & 一键快照与红绿对比 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{下一步可以做什么？}\label{sec:next}
+
+\begin{itemize}
+  \item 点顶部「📖 新手教程」随时查阅界面全图解与 10 大常见场景。
+  \item 点「工具 ▾ → 🕒 版本快照与对比」给论文拍一份本地存档。
+  \item 在底部状态栏点击字数统计，查看各章节字数占比并设定写作目标。
+  \item 写完后点「工具 ▾ → 📦 打包投稿」，一键导出干净的投稿源码包或终版 PDF。
+\end{itemize}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

@@ -1,0 +1,25 @@
+{
+  "chinese": [
+    "main.tex",
+    "references.bib"
+  ],
+  "english": [
+    "main.tex",
+    "references.bib"
+  ],
+  "tutorial": [
+    "main.tex",
+    "references.bib"
+  ],
+  "thesis": [
+    "main.tex",
+    "sections/intro.tex",
+    "sections/method.tex",
+    "sections/experiments.tex",
+    "sections/conclusion.tex",
+    "references.bib"
+  ],
+  "beamer": [
+    "main.tex"
+  ]
+}

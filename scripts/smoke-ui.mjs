@@ -396,7 +396,10 @@ async function main() {
     await click('#saveButton');
     await probe(`document.querySelector('#saveButton').disabled`);
     const continued = await fs.readFile(path.join(firstFolder, 'main.tex'), 'utf8');
-    check('生成后可直接在第一段末尾续写', continued.includes('20\\%。接着记录第二次观察。'));
+    const landedAt = continued.indexOf('接着记录第二次观察。');
+    check('生成后可直接在第一段末尾续写', continued.includes('20\\%。接着记录第二次观察。'),
+      landedAt < 0 ? `续写没写进磁盘；saveButton.disabled=${await js(`document.querySelector('#saveButton').disabled`)}`
+        : `续写落在 …${JSON.stringify(continued.slice(Math.max(0, landedAt - 30), landedAt + 12))}…`);
     step('预览、取消、应用并撤销跨文件替换');
     await click('#searchProjectBtn');
     await js(`document.querySelector('#searchInput').value = '校园步行观察';
@@ -674,8 +677,9 @@ async function main() {
     await typeSearch('(?:a|aa)+$');
     await probe(`!/正在搜索/.test(document.querySelector('#searchMeta').textContent)`, 30000);
     const timeoutView = await searchView();
+    // 桌面版的 Rust 正则引擎是线性时间的，这个模式不会超时，只会照常扫满前 200 个文件——那就必须如实说「只扫完」
     check('正则超时时说清是「没扫完」而不是「没有」',
-      !/没有找到匹配内容/.test(timeoutView.meta) && /超时|没有扫完/.test(timeoutView.meta) && /关键词/.test(timeoutView.hint),
+      !/没有找到匹配内容/.test(timeoutView.meta) && (desktop ? /超时|没有扫完|只扫完/ : /超时|没有扫完/).test(timeoutView.meta) && /关键词/.test(timeoutView.hint),
       `「${timeoutView.meta} ${timeoutView.hint}」`);
     await js(`(function(){ var d = document.querySelector('#searchModal'); if (d.open) d.close(); return true; })()`);
 

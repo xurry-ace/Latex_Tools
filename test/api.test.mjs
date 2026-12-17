@@ -11,6 +11,14 @@ import { fileURLToPath } from 'node:url';
 
 const repository = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
+// Both local servers implement the same HTTP contract, so every shared case can run against either one:
+// `npm test` uses the Node server, `npm run test:rust` the Rust server inside the desktop app (`--server` mode).
+// YANTAI_RUST_BIN points at another build of that binary, e.g. `src-tauri/target/debug/yantai-latex`.
+const sharedBackend = process.env.YANTAI_TEST_BACKEND === 'rust' ? 'rust' : 'node';
+const rustBinary = process.env.YANTAI_RUST_BIN
+  ? path.resolve(repository, process.env.YANTAI_RUST_BIN)
+  : path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex');
+
 // One pixel, so `/api/asset` has something real to stream.
 const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 
@@ -79,6 +87,14 @@ function run(command, args, { env = process.env } = {}) {
   });
 }
 
+// Makes one file undeletable (and back): `chflags uchg` on macOS, `chattr +i` on Linux, where the flag also
+// binds root. Used where a removal has to fail for real.
+function setImmutable(file, on) {
+  return process.platform === 'darwin'
+    ? run('chflags', [on ? 'uchg' : 'nouchg', file])
+    : run('chattr', [on ? '+i' : '-i', file]);
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -108,8 +124,9 @@ async function toolDirectory({ engine, extraPath, barePath = false, empty = fals
 async function startServer({ env = {}, desktop = false, waitMs = 15_000 } = {}) {
   const port = await availablePort();
   const base = `http://127.0.0.1:${port}`;
-  const executable = desktop ? path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex') : process.execPath;
-  const args = desktop ? ['--server', '--port', String(port)] : ['server/index.mjs'];
+  const rust = desktop || sharedBackend === 'rust';
+  const executable = rust ? rustBinary : process.execPath;
+  const args = rust ? ['--server', '--port', String(port)] : ['server/index.mjs'];
   const child = spawn(executable, args, {
     cwd: repository,
     env: { ...process.env, PORT: String(port), ...env },
@@ -258,7 +275,10 @@ async function createFixture({
     }
   };
 
-  fixture.server = await startServer({ env: { ...enginePaths, ...env, ...(server.desktop && tool ? { TECTONIC_BIN: path.join(tool.bin, 'tectonic') } : {}), ...(tool ? { PATH: tool.PATH } : {}) }, ...server });
+  // The Rust server also looks in Homebrew's folders (a Finder-launched app has no shell PATH), so it is pinned to
+  // the fake engine explicitly; otherwise a real tectonic on the developer's Mac would answer the test.
+  const rust = server.desktop || sharedBackend === 'rust';
+  fixture.server = await startServer({ env: { ...enginePaths, ...env, ...(rust && tool ? { TECTONIC_BIN: path.join(tool.bin, 'tectonic') } : {}), ...(tool ? { PATH: tool.PATH } : {}) }, ...server });
   if (withProject) {
     const opened = await fixture.server.api('/api/project/open', 'POST', { path: project });
     assert.equal(opened.status, 200, `fixture opens its project: ${opened.text}`);
@@ -513,13 +533,13 @@ describe('project files and assets', () => {
       // intact, and the flag is cleared again below so the temporary project can still be thrown away.
       const protectedFile = path.join(locked, 'keep.pdf');
       await fs.writeFile(protectedFile, '%PDF-1.4 protected');
-      const lock = await run('chflags', ['uchg', protectedFile]);
+      const lock = await setImmutable(protectedFile, true);
       assert.equal(lock.code, 0, `the fixture can make one file undeletable: ${lock.stderr}`);
       let partial;
       try {
         partial = await server.api('/api/build/clean', 'POST', {});
       } finally {
-        await run('chflags', ['nouchg', protectedFile]);
+        await setImmutable(protectedFile, false);
       }
       assert.equal(partial.status, 200);
       assert.equal(partial.data.ok, false, 'a failed removal must not be reported as a clean cache');
@@ -666,7 +686,14 @@ describe('search and references', () => {
       const runaway = await server.api('/api/search', 'POST', { query: '(?:a|aa)+$', regex: true });
       const elapsed = Date.now() - startedAt;
       assert.equal(runaway.status, 200, 'a runaway pattern answers, it never becomes a 500');
-      assert.equal(runaway.data.timedOut, true, JSON.stringify(runaway.data));
+      if (sharedBackend === 'rust') {
+        // Rust's regex engine is linear-time: the same pattern simply finishes, and that is reported as a
+        // complete scan without matches rather than as a timeout.
+        assert.equal(runaway.data.timedOut, false, JSON.stringify(runaway.data));
+        assert.deepEqual(runaway.data.matches, []);
+      } else {
+        assert.equal(runaway.data.timedOut, true, JSON.stringify(runaway.data));
+      }
       assert.ok(elapsed < 8_000, `the scan was cut off at the budget, took ${elapsed}ms`);
       const probeStart = Date.now();
       assert.equal((await server.api('/api/status')).status, 200);
@@ -1983,7 +2010,7 @@ describe('100x studio endpoints: snapshots, symbol refactor, submission export, 
 
 for (const desktop of [false, true]) {
   const engine = desktop ? 'Rust desktop' : 'Node';
-  const built = await exists(path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex'));
+  const built = await exists(rustBinary);
   test(engine + ' guarded replacement and undo', { skip: desktop && !built }, async () => {
     await withFixture({ server: { desktop }, files: { 'main.tex': '原稿' } }, async ({ project, server }) => {
       const target = path.join(project, 'main.tex');
@@ -2011,7 +2038,7 @@ for (const desktop of [false, true]) {
 }
 
 test('desktop automatic compile reuses only unchanged inputs and intact outputs', {
-  skip: !await exists(path.join(repository, 'dist-app/砚台.app/Contents/MacOS/yantai-latex'))
+  skip: !await exists(rustBinary)
 }, async () => {
   const engine = fakeEngine(`
     echo pdf > "$outdir/$stem.pdf"
@@ -2019,7 +2046,7 @@ test('desktop automatic compile reuses only unchanged inputs and intact outputs'
   `);
   await withFixture({ server: { desktop: true }, engine, files: {
     'main.tex': '\\input{sections/a}', 'sections/a.tex': 'chapter', 'refs.bib': 'refs'
-  } }, async ({ server, place, logFile, project }) => {
+  } }, async ({ server, place, logFile, buildDirOf }) => {
     async function compile(allowReuse, expected) {
       const result = await server.api('/api/compile', 'POST', { rootFile: 'main.tex', allowReuse });
       assert.equal(result.status, 200, result.text);
@@ -2033,7 +2060,7 @@ test('desktop automatic compile reuses only unchanged inputs and intact outputs'
     await place('refs.bib', 'other');
     await compile(true, false);
     await compile(true, true);
-    await fs.unlink(path.join(project, '.latex-tools/build/main.synctex.gz'));
+    await fs.unlink(path.join(buildDirOf('main.tex'), 'main.synctex.gz'));
     await compile(true, false);
     await compile(false, false);
     assert.equal((await engineCalls(logFile)).length, 5);

@@ -1,0 +1,27 @@
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage{amsmath,amssymb,graphicx,booktabs,geometry}
+\geometry{left=2.5cm,right=2.5cm,top=2.5cm,bottom=2.5cm}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\title{面向学术研究的模块化毕业论文模板}
+\author{作者姓名 \\ \small 学院名称 · 专业方向}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文采用多文件模块化结构组织毕业论文，将引言、研究方法、实验分析与结论拆分为独立的章节文件（位于 \texttt{sections/} 目录），便于大型论文的分工协作、快速定位与版本快照管理。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\input{sections/intro}
+\input{sections/method}
+\input{sections/experiments}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

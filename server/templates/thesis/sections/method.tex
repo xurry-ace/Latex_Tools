@@ -1,0 +1,12 @@
+\section{研究方法}\label{sec:method}
+
+\subsection{问题定义}\label{sec:problem}
+
+设输入特征矩阵为 $X \in \mathbb{R}^{n \times d}$，目标优化函数可写为：
+
+\begin{equation}
+  \min_{\theta} \; \mathcal{L}(\theta) = \frac{1}{n} \sum_{i=1}^{n} \ell\bigl(f_{\theta}(x_i), y_i\bigr) + \lambda \|\theta\|_2^2
+  \label{eq:objective}
+\end{equation}
+
+其中 $\lambda > 0$ 为正则化系数。公式~\eqref{eq:objective} 的求解过程将在下一节验证。

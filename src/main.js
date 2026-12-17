@@ -103,9 +103,9 @@ async function renderKatexInto(container, rawTex, { displayMode = true, envName 
 }
 
 // 与服务端 server/index.mjs 同名常量保持一致（见 docs/round-2026-11-12-contract.md §7）。
-// 前端超时留出 10s 余量，避免服务端还在收尾时前端先断开。
-const COMPILE_TIMEOUT_MS = 180_000;
-const SNIPPET_TIMEOUT_MS = 120_000;
+// 服务端的编译超时按「多久没有输出」计算：首次编译下载字体时一直在输出进度，不会被中途杀掉；
+// 单次编译最长 COMPILE_MAX_MS。前端多等 10s 余量，避免服务端还在收尾时前端先断开。
+const COMPILE_MAX_MS = 900_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 
@@ -3047,7 +3047,7 @@ async function compile({ silentSuccess = false, silent = false, allowReuse = fal
   $('#previewCaption').textContent = '正在编译…';
   let result;
   try {
-    result = await send('/api/compile', 'POST', { rootFile: rootAtStart, token, allowReuse }, { signal: AbortSignal.timeout(COMPILE_TIMEOUT_MS + 10_000) });
+    result = await send('/api/compile', 'POST', { rootFile: rootAtStart, token, allowReuse }, { signal: AbortSignal.timeout(COMPILE_MAX_MS + 10_000) });
   } catch (error) {
     if (version !== projectVersion) return;
     if (error.status === 409) {
@@ -3125,7 +3125,7 @@ async function compileSnippet({ source, editorFile, fromLine, toLine, bodyStart 
       bodyStart,
       rootFile: rootAtStart,
       token
-    }, { signal: AbortSignal.timeout(SNIPPET_TIMEOUT_MS + 10_000) });
+    }, { signal: AbortSignal.timeout(COMPILE_MAX_MS + 10_000) });
   } catch (error) {
     if (version !== projectVersion) return;
     // 409 的响应体是服务端统一 errorEnvelope，直接念服务端的原因
@@ -8001,15 +8001,14 @@ $('#copyFlattenedBtn').addEventListener('click', async () => {
 $('#downloadFlattenedBtn').addEventListener('click', () => {
   if (!lastFlattenedTex) return;
   const base = (state.rootFile || 'main.tex').split('/').pop().replace(/\.tex$/i, '');
-  const blob = new Blob([lastFlattenedTex], { type: 'application/x-tex;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
+  // A data: URL rather than a blob: one — the macOS desktop window (WKWebView) cannot download blob URLs on
+  // older systems, while data: URLs work everywhere.
   const a = document.createElement('a');
-  a.href = url;
+  a.href = 'data:application/x-tex;charset=utf-8,' + encodeURIComponent(lastFlattenedTex);
   a.download = `${base}-flattened.tex`;
   document.body.append(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 3000);
   notify(`已下载 ${base}-flattened.tex`, 'success');
 });
 // DOI / arXiv BibTeX fetch button

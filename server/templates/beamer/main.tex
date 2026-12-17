@@ -1,0 +1,71 @@
+\documentclass[UTF8,aspectratio=169]{ctexbeamer}
+\usetheme{Madrid}
+\usecolortheme{seagull}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+
+\title[学术汇报]{研究进展汇报与答辩演示}
+\subtitle{使用砚台 LaTeX 写作台制作}
+\author{汇报人姓名}
+\institute{某某大学 · 某某实验室}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{汇报提纲}
+  \tableofcontents
+\end{frame}
+
+\section{研究背景与动机}
+\begin{frame}{研究背景与核心问题}
+  \begin{itemize}
+    \item \textbf{背景痛点}：传统方法在复杂场景下泛化能力受限。
+    \item \textbf{核心观察}：引入结构化先验可显著降低采样复杂度。
+    \item \textbf{本文贡献}：提出高效建模框架并在多项指标上取得提升。
+  \end{itemize}
+\end{frame}
+
+\section{方法与核心公式}
+\begin{frame}{模型设计与目标函数}
+  \begin{block}{核心优化目标}
+    \begin{equation}
+      \mathcal{L}(\theta) = \mathbb{E}_{(x,y)\sim\mathcal{D}}\bigl[\ell(f_\theta(x), y)\bigr] + \lambda \|\theta\|_2^2
+    \end{equation}
+  \end{block}
+  \vspace{0.6em}
+  \begin{columns}
+    \column{0.5\textwidth}
+    \textbf{优势一：计算高效}\\
+    相比基线方法推理速度提升 30\%。
+    \column{0.5\textwidth}
+    \textbf{优势二：理论可解释}\\
+    具备清晰的收敛上界保证。
+  \end{columns}
+\end{frame}
+
+\section{实验结果}
+\begin{frame}{主要实验对比}
+  \begin{table}
+    \centering
+    \begin{tabular}{lcc}
+      \toprule
+      模型 & 准确率 (\%) & 推理延迟 (ms) \\
+      \midrule
+      Baseline & 85.4 & 19.2 \\
+      \textbf{Ours} & \textbf{93.1} & \textbf{12.6} \\
+      \bottomrule
+    \end{tabular}
+  \end{table}
+\end{frame}
+
+\section{总结}
+\begin{frame}{总结与致谢}
+  \centering
+  \Large \textbf{感谢各位老师与同学的聆听！}\\[1em]
+  \normalsize 欢迎批评指正 · Q\&A
+\end{frame}
+
+\end{document}
